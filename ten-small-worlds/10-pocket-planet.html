@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Pocket Planet · Ten small worlds</title><meta name="description" content="A whole planet to sculpt, down to the glowing core."><meta name="theme-color" content="#15110f"><link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="kit.css"></head><body>
+<script src="vendor/three.min.js"></script><script src="kit.js"></script>
+<script>
+'use strict'
+const { clamp, lerp, damp, rand, randi, TAU, audio: A } = K
+// full 3D like Astroneer, kept small: one planet you can hold, made of a smooth density field
+const N = 84, NN = N * N, CH = 14, NC = N / CH, HALF = N / 2, SR = 27, SEA = 25.7, R3 = N * NN, CORE = 11, BALL = 10.1
+const d = new Float32Array(R3), deep = new Float32Array(R3), poured = new Float32Array(R3), chunks = [], dirty = new Set()
+const I = (x, y, z) => (z * N + y) * N + x
+let R, scene, cam, planet, sun, mat, sea, core, coreL, air, stars, ringM, moon, halo, dummy, bitM, gemM, haloM, propM = {}, hit = null, rockS, spinS, lastFrame = -1
+const q = new THREE.Quaternion(), bits = [], props = [], gems = [], clouds = []
+const spin = { x: 0, y: 0, lx: 0, ly: 0 }, tool = { x: 0, y: 0, z: 0, on: 0, acc: 0 }, give = new K.Spring(0, 150, 11), press = new K.Spring(0, 260, 12), beat = new K.Spring(0, 90, 5)
+let home = 100, zoomT = 100, zoomV = 100, gemN = 0, combo = 0, grab = false, hand = 0, deepest = 0, seen = false, propsMove = true, over = 0
+const GEM = ['#6fe0d2', '#ffc857', '#ff8fa6']
+// the planet is a layer cake: every band has its own colour and its own sound
+const LAYERS = [[0, '#6b4632'], [1.3, '#c97b4b'], [4.3, '#efc680'], [5.5, '#bd727c'], [9.2, '#7f6ca6'], [13, '#4c4c82'], [16, '#3c2a45']]
+const layerAt = (dep) => { let n = 0; while (n < LAYERS.length - 1 && dep > LAYERS[n + 1][0]) n++; return n }
+
+// trilinear reads of a field, in planet space
+const read = (f, x, y, z) => {
+  x += HALF; y += HALF; z += HALF; const M = N - 1.001; x = x < 0 ? 0 : x > M ? M : x; y = y < 0 ? 0 : y > M ? M : y; z = z < 0 ? 0 : z > M ? M : z
+  const i = x | 0, j = y | 0, k = z | 0, u = x - i, v = y - j, w = z - k, a = (k * N + j) * N + i, b = a + N, c = a + NN, e = c + N
+  const p = f[a] + (f[a + 1] - f[a]) * u, r = f[b] + (f[b + 1] - f[b]) * u, s = f[c] + (f[c + 1] - f[c]) * u, t = f[e] + (f[e + 1] - f[e]) * u, m = p + (r - p) * v; return m + (s + (t - s) * v - m) * w
+}
+const at = (x, y, z) => read(d, x, y, z)
+const surfR = (nx, ny, nz) => SR + K.noise3(nx * 1.7 + 4, ny * 1.7, nz * 1.7) * 5.2 + K.noise3(nx * 3.9, ny * 3.9 + 9, nz * 3.9) * 2 + Math.max(0, K.noise3(nx * 2.3 + 20, ny * 2.3, nz * 2.3) - 0.22) * 15
+
+const lin = (h) => { const c = new THREE.Color(h); return `vec3(${c.r.toFixed(4)},${c.g.toFixed(4)},${c.b.toFixed(4)})` }
+const N3 = `
+float h3(vec3 p){p=fract(p*.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+float n3(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);return mix(mix(mix(h3(i),h3(i+vec3(1,0,0)),f.x),mix(h3(i+vec3(0,1,0)),h3(i+vec3(1,1,0)),f.x),f.y),mix(mix(h3(i+vec3(0,0,1)),h3(i+vec3(1,0,1)),f.x),mix(h3(i+vec3(0,1,1)),h3(i+vec3(1,1,1)),f.x),f.y),f.z);}
+`
+// the ground: colour is worked out per pixel from how deep this spot once was, so every edge is smooth
+const GROUND = `
+  float r=length(vO),dep=vA.x,up=vA.y,a=n3(vO*.55),b=n3(vO.zxy*1.15+vO.yzx*.6)*.65+n3(vO.yzx*2.6+vO*.8)*.35,c0=n3(vO*.16+9.),fine=n3(vO.yzx*3.3+vO*1.9);
+  float x=dep+(a-.5)*1.3+(b-.5)*.4+(c0-.5)*1.6*smoothstep(1.,4.,dep);
+  vec3 c=${lin(LAYERS[0][1])};
+${LAYERS.slice(1).map(([z, h]) => `  c=mix(c,${lin(h)},smoothstep(${(z - 0.09).toFixed(2)},${(z + 0.09).toFixed(2)},x));c*=1.-.22*smoothstep(.30,.0,abs(x-${z.toFixed(2)}));`).join('\n')}
+  c*=.90+.20*fine;c=mix(c,c*1.35,smoothstep(.70,.76,n3(vO*2.3+4.))*smoothstep(1.4,2.,x)*.55);          // pebbles
+  float turf=smoothstep(.92,.78,dep+(b-.5)*.7)*max(smoothstep(.22,.36,up+(b-.5)*.25),smoothstep(.45,.25,dep));
+  vec3 g=mix(${lin('#86b84f')},${lin('#a8cf62')},smoothstep(.25,.75,a));g=mix(g,${lin('#c3d873')},smoothstep(.55,.8,c0)*.5);g*=.95+.10*fine;
+  float high=r-${SR.toFixed(1)}+(a-.5)*1.2;g=mix(g,${lin('#b3a6b8')},smoothstep(4.6,5.2,high));g=mix(g,${lin('#fdfaf6')},smoothstep(6.3,6.7,high)*smoothstep(.35,.55,up));
+  g=mix(g,${lin('#f5e0a6')},smoothstep(.95,.75,r-${SEA.toFixed(1)}+(a-.5)*.7));
+  c=mix(c,g,turf);
+  // land you raised is fresh earth first, then grass finds it
+  if(vA.z>.01){float age=tm-vA.z;vec3 e=mix(${lin('#d69a68')},${lin('#c58453')},smoothstep(.3,.7,b));float gr=smoothstep(2.5,6.,age-(b*2.+a)*1.6)*smoothstep(.30,.48,up+(b-.5)*.2);vec3 gg=mix(g,${lin('#a8cf62')},.25);c=mix(c,mix(e,gg,gr),smoothstep(.01,.5,vA.z));}
+  float wetS=smoothstep(.25,-.1,r-${SEA.toFixed(1)})*turf;c*=1.-.25*wetS;
+  diffuseColor.rgb=c;
+  float hot=smoothstep(18.,${CORE.toFixed(1)},r);float vein=smoothstep(.07,.015,abs(n3(vO*.75+3.)-.5))*smoothstep(14.5,12.,r);
+  heat=${lin('#ff7a2e')}*(hot*hot*.55+vein*(1.1+.35*sin(tm*1.6+r)))*(1.+pulse*.5)+c*.10*smoothstep(1.,6.,dep);
+`
+
+function init(g) {
+  K.seedNoise(64)
+  for (let z = 0; z < N; z++) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const X = x - HALF, Y = y - HALF, Z = z - HALF, r = Math.hypot(X, Y, Z) || 0.001, i = I(x, y, z); if (r > 41) { d[i] = -1; deep[i] = SR - r; continue }
+    const s = surfR(X / r, Y / r, Z / r) - r; deep[i] = s; let v = s * 0.34; if (r < SR - 3 && r > CORE) { const c = Math.abs(K.noise3(X * 0.085, Y * 0.085, Z * 0.085)) + Math.abs(K.noise3(X * 0.085 + 40, Y * 0.085, Z * 0.085)); v = Math.min(v, (c - 0.13) * 5) } d[i] = clamp(Math.min(v, (r - CORE) * 0.5), -1, 1)
+  }
+  R = new THREE.WebGLRenderer({ canvas: g.glc, antialias: true, powerPreference: 'high-performance' }); R.shadowMap.enabled = true; R.toneMapping = THREE.NoToneMapping
+  scene = new THREE.Scene(); cam = new THREE.PerspectiveCamera(38, 1, 4, 1600); sun = new THREE.DirectionalLight('#ffeccb', 3.05); sun.position.set(-52, 50, 66); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); const s = sun.shadow.camera; s.left = s.bottom = -42; s.right = s.top = 42; s.near = 20; s.far = 170; sun.shadow.bias = -0.0008; sun.shadow.normalBias = 0.3; scene.add(sun, new THREE.HemisphereLight('#dfe2ff', '#a07a90', 1.6))
+  planet = new THREE.Group(); scene.add(planet)
+  const U = { tm: { value: 0 }, pulse: { value: 0 } }; mat = new THREE.MeshLambertMaterial(); mat.userData = U
+  mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, U)
+    sh.vertexShader = 'attribute vec3 aA;varying vec3 vO,vA;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvO=position;vA=aA;')
+    sh.fragmentShader = 'uniform float tm,pulse;varying vec3 vO,vA;\n' + N3 + sh.fragmentShader.replace('#include <color_fragment>', 'vec3 heat;{' + GROUND + '}').replace('#include <emissivemap_fragment>', 'totalEmissiveRadiance+=heat;')
+  }
+  for (let c = 0; c < NC ** 3; c++) { chunks.push(null); mesh(c) }
+  seaInit()
+  core = new THREE.Mesh(new THREE.IcosahedronGeometry(BALL, 12), new THREE.ShaderMaterial({ uniforms: { t: { value: 0 }, k: { value: 0 } }, vertexShader: 'varying vec3 o,n;void main(){o=position;n=normalize(normalMatrix*normal);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}', fragmentShader: N3 + 'uniform float t,k;varying vec3 o,n;void main(){float a=n3(o*.45+vec3(0.,t*.22,0.))*.65+n3(o*1.1-vec3(t*.3,0.,0.))*.35;vec3 c=mix(vec3(1.,.40,.16),vec3(1.,.84,.42),smoothstep(.34,.60,a+k*.1));c=mix(c,vec3(1.,.97,.80),smoothstep(.62,.74,a+k*.12));gl_FragColor=vec4(c*(.86+.2*n.z+.12*k),1.);}' })); planet.add(core); coreL = new THREE.PointLight('#ff9448', 420, 27, 1.7); planet.add(coreL)
+  // a night sky with a little colour in it, and a warm rim of air
+  const back = new THREE.Mesh(new THREE.SphereGeometry(420, 24, 16), new THREE.ShaderMaterial({ side: THREE.BackSide, depthWrite: false, vertexShader: 'varying vec4 s;void main(){gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);s=gl_Position;}', fragmentShader: N3 + 'varying vec4 s;void main(){vec2 p=s.xy/s.w;float r=length(p*vec2(1.,.85));vec3 c=mix(vec3(.185,.150,.315),vec3(.075,.062,.150),smoothstep(.1,1.2,r));float n=n3(vec3(p*1.7,3.))*.6+n3(vec3(p*4.,7.))*.4;c+=vec3(.10,.05,.10)*smoothstep(.45,.85,n)*(1.-.5*r);c+=(h3(vec3(gl_FragCoord.xy*.37,1.))-.5)/160.;gl_FragColor=vec4(c,1.);}' })); back.renderOrder = -2; scene.add(back)
+  air = new THREE.Mesh(new THREE.IcosahedronGeometry(43, 16), new THREE.ShaderMaterial({ transparent: true, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { l: { value: new THREE.Vector3() } }, vertexShader: 'varying vec3 n,p;void main(){n=normalize(normalMatrix*normal);vec4 q=modelViewMatrix*vec4(position,1.);p=q.xyz;gl_Position=projectionMatrix*q;}', fragmentShader: 'uniform vec3 l;varying vec3 n,p;void main(){float f=max(0.,dot(normalize(n),normalize(p)));float a=pow(min(1.,f/.74),5.);float s=dot(normalize(n.xy+1e-5),normalize(l.xy))*.5+.5;gl_FragColor=vec4(mix(vec3(.16,.22,.50),vec3(.62,.58,.62),s)*a*(.16+.34*s),1.);}' })); air.renderOrder = -1; scene.add(air)
+  { const p = [], c = [], r = K.seeded(3); for (let i = 0; i < 900; i++) { const a = r() * TAU, z = r() * 2 - 1, s = Math.sqrt(1 - z * z); p.push(Math.cos(a) * s * 300, z * 300, Math.sin(a) * s * 300); const b = 0.25 + r() * r() * 0.75; c.push(b, b * (0.86 + r() * 0.14), b * (0.75 + r() * 0.25)) } const ge = new THREE.BufferGeometry(); ge.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); ge.setAttribute('color', new THREE.Float32BufferAttribute(c, 3)); stars = new THREE.Points(ge, new THREE.PointsMaterial({ size: 1.9, vertexColors: true, sizeAttenuation: true, transparent: true, depthWrite: false, map: dot() })); scene.add(stars) }
+  dummy = new THREE.Object3D(); const inst = (geo, m, n, parent, shade = true) => { const o = new THREE.InstancedMesh(geo, m, n); o.frustumCulled = false; o.castShadow = shade; o.count = 0; for (let i = 0; i < n; i++) o.setColorAt(i, new THREE.Color('#fff')); parent.add(o); return o }
+  bitM = inst(new THREE.IcosahedronGeometry(1, 0), new THREE.MeshLambertMaterial({ flatShading: true }), 420, planet)
+  ringM = new THREE.Mesh(new THREE.TorusGeometry(1, 0.026, 8, 72), new THREE.MeshBasicMaterial({ color: '#fff4dc', transparent: true, opacity: 0.9, depthTest: false })); ringM.renderOrder = 9; planet.add(ringM)
+  moon = new THREE.Mesh(new THREE.IcosahedronGeometry(2.7, 2), new THREE.MeshLambertMaterial({ color: '#e2d2c8', flatShading: true })); scene.add(moon)
+  // things that stand on the ground: they hop and tumble when you take it away
+  const G = { pine: () => join([[new THREE.CylinderGeometry(0.13, 0.17, 0.8, 6), '#8a5d40', 0.4], [new THREE.ConeGeometry(0.88, 1.3, 7), '#4f9468', 1.25], [new THREE.ConeGeometry(0.68, 1.1, 7), '#5da873', 1.95], [new THREE.ConeGeometry(0.44, 0.9, 7), '#74bd80', 2.6]]), oak: () => join([[new THREE.CylinderGeometry(0.15, 0.2, 1, 6), '#8a5d40', 0.5], [new THREE.IcosahedronGeometry(0.95, 1), '#7db552', 1.55], [new THREE.IcosahedronGeometry(0.62, 1), '#a0d066', 2.05, 0.3, 0.2]]), hut: () => join([[new THREE.CylinderGeometry(0.85, 0.95, 1.1, 8), '#fbecce', 0.5], [new THREE.ConeGeometry(1.32, 1.15, 8), '#e2694f', 1.6], [new THREE.CylinderGeometry(0.14, 0.14, 0.7, 6), '#a06a50', 2, 0.55], [new THREE.BoxGeometry(0.42, 0.66, 0.2), '#6b4130', 0.34, 0, 0.88], [new THREE.BoxGeometry(0.2, 0.3, 0.42), '#ffd98a', 0.62, 0.86, 0.1]]), rock: () => join([[new THREE.IcosahedronGeometry(0.6, 0), '#b7aab8', 0.24]]) }
+  for (const k in G) { propM[k] = new THREE.InstancedMesh(G[k](), new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }), 260); propM[k].castShadow = true; propM[k].frustumCulled = false; planet.add(propM[k]) }
+  const rn = K.seeded(8), dir = () => { const z = rn() * 2 - 1, a = rn() * TAU, s = Math.sqrt(1 - z * z); return [Math.cos(a) * s, z, Math.sin(a) * s] }
+  for (let i = 0; i < 620; i++) { const n = dir(), r = ground(n); if (r < SEA + 0.9) { rn(); continue } const f = K.noise3(n[0] * 3, n[1] * 3, n[2] * 3), k = r > SR + 5.4 ? 'rock' : f > 0.02 ? (rn() < 0.6 ? 'pine' : 'oak') : rn() < 0.12 ? 'rock' : rn() < 0.12 ? 'hut' : null; if (!k || props.some((o) => (o.n[0] - n[0]) ** 2 + (o.n[1] - n[1]) ** 2 + (o.n[2] - n[2]) ** 2 < (k === 'hut' || o.k === 'hut' ? 0.0075 : 0.0022))) continue; props.push({ k, n, r: r - 0.12, s: k === 'hut' ? 1 + rn() * 0.2 : 0.72 + rn() * 0.55, a: rn() * TAU, on: 1, sp: new K.Spring(1, 200, 9) }) }
+  for (let i = 0; i < 230; i++) { const n = dir(), r = 12 + rn() * 14; for (let j = 0; j < 3; j++) { const x = n[0] * r + (rn() - 0.5) * 2.6, y = n[1] * r + (rn() - 0.5) * 2.6, z = n[2] * r + (rn() - 0.5) * 2.6; if (at(x, y, z) > 0.4) gems.push({ x, y, z, vx: 0, vy: 0, vz: 0, on: 0, k: i % 3, a: rn() * 6, t: 0, s: 0.5 + rn() * 0.35 }) } }
+  const gm = () => new THREE.MeshLambertMaterial({ emissive: '#4a4a4a', flatShading: true }); gemM = inst(new THREE.IcosahedronGeometry(1, 0), gm(), 700, planet); halo = new THREE.Group(); halo.rotation.set(0.3, 0, -0.16); scene.add(halo); haloM = inst(new THREE.IcosahedronGeometry(1, 0), gm(), 700, halo, false)
+  const puff = [0, 1, 2].map((v) => { const r = K.seeded(v + 20), l = []; for (let j = 0; j < 6; j++) { const u = (j - 2.5) / 2.5, a = new THREE.IcosahedronGeometry((1.65 - Math.abs(u) * 0.8) * (0.85 + r() * 0.3), 1); a.scale(1.15, 0.62, 1); l.push([a, '#ffffff', r() * 0.35, u * 3, (r() - 0.5) * 1.5]) } return join(l) })
+  for (let i = 0; i < 8; i++) { const c = new THREE.Mesh(puff[i % 3], new THREE.MeshLambertMaterial({ color: '#ffffff', emissive: '#4a4458', transparent: true, opacity: 0.96, flatShading: true })); c.castShadow = true; scene.add(c); clouds.push({ c, a: i / 8 * TAU + rand(0.5), i: rand(-0.75, 0.75), v: rand(0.018, 0.036), r: 36.5 + rand(1.5), o: 1 }) }
+  q.setFromEuler(new THREE.Euler(0.35, 0.5, 0)); rockS = A.loop({ type: 'lowpass', q: 0.8, f: 380 }); spinS = A.loop({ type: 'bandpass', q: 0.5, f: 420 }); resize(g); zoomV = zoomT * 1.12
+}
+function dot() { return new THREE.CanvasTexture(K.glow('#ffffff', 32)) }
+function join(parts) { const p = [], n = [], c = []; for (const [g0, col, y, x = 0, z = 0] of parts) { const g = g0.index ? g0.toNonIndexed() : g0, a = g.attributes.position.array, b = g.attributes.normal.array, k = new THREE.Color(col); for (let i = 0; i < a.length; i += 3) { p.push(a[i] + x, a[i + 1] + y, a[i + 2] + z); n.push(b[i], b[i + 1], b[i + 2]); c.push(k.r, k.g, k.b) } } const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute(n, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(c, 3)); return g }
+const ground = (n) => { for (let r = 40; r > 8; r -= 0.25) if (at(n[0] * r, n[1] * r, n[2] * r) > 0) return r; return 8 }
+
+// ── surface nets: one point per crossed cell, quads between them. Written into fixed arrays, so a chunk costs a
+//    fraction of a millisecond and every touched chunk is rebuilt in the same frame: no seams, no waiting ──
+const CC = CH + 2, vid = new Int32Array(CC ** 3), PV = new Float32Array(3 * 4096), NV = new Float32Array(3 * 4096), AV = new Float32Array(3 * 4096), XV = new Uint16Array(65536), E8 = new Float32Array(8)
+const EDGES = []; for (let i = 0; i < 8; i++) for (const b of [1, 2, 4]) if (!(i & b)) EDGES.push([i, i | b, i & 1, (i >> 1) & 1, (i >> 2) & 1, b])
+function mesh(id) {
+  const cx = (id % NC) * CH, cy = ((id / NC | 0) % NC) * CH, cz = (id / NC / NC | 0) * CH; let n = 0, m = 0
+  for (let z = 0; z <= CH; z++) for (let y = 0; y <= CH; y++) for (let x = 0; x <= CH; x++) {
+    const gx = cx + x - 1, gy = cy + y - 1, gz = cz + z - 1, k = (z * CC + y) * CC + x; vid[k] = -1; if (gx < 0 || gy < 0 || gz < 0 || gx > N - 2 || gy > N - 2 || gz > N - 2) continue
+    const a = (gz * N + gy) * N + gx, s0 = d[a] > 0; if (d[a + 1] > 0 === s0 && d[a + N] > 0 === s0 && d[a + N + 1] > 0 === s0 && d[a + NN] > 0 === s0 && d[a + NN + 1] > 0 === s0 && d[a + NN + N] > 0 === s0 && d[a + NN + N + 1] > 0 === s0) continue
+    E8[0] = d[a]; E8[1] = d[a + 1]; E8[2] = d[a + N]; E8[3] = d[a + N + 1]; E8[4] = d[a + NN]; E8[5] = d[a + NN + 1]; E8[6] = d[a + NN + N]; E8[7] = d[a + NN + N + 1]
+    let sx = 0, sy = 0, sz = 0, c = 0; for (let e = 0; e < 12; e++) { const E = EDGES[e], u = E8[E[0]], v = E8[E[1]]; if ((u > 0) === (v > 0)) continue; const t = u / (u - v); sx += E[2] + (E[5] === 1 ? t : 0); sy += E[3] + (E[5] === 2 ? t : 0); sz += E[4] + (E[5] === 4 ? t : 0); c++ }
+    const px = gx + sx / c - HALF, py = gy + sy / c - HALF, pz = gz + sz / c - HALF, E = 0.8; let nx = at(px - E, py, pz) - at(px + E, py, pz), ny = at(px, py - E, pz) - at(px, py + E, pz), nz = at(px, py, pz - E) - at(px, py, pz + E); const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l
+    let po = 0; if (poured[a] > po) po = poured[a]; if (poured[a + 1] > po) po = poured[a + 1]; if (poured[a + N] > po) po = poured[a + N]; if (poured[a + N + 1] > po) po = poured[a + N + 1]; if (poured[a + NN] > po) po = poured[a + NN]; if (poured[a + NN + 1] > po) po = poured[a + NN + 1]; if (poured[a + NN + N] > po) po = poured[a + NN + N]; if (poured[a + NN + N + 1] > po) po = poured[a + NN + N + 1]
+    const j = n * 3; PV[j] = px; PV[j + 1] = py; PV[j + 2] = pz; NV[j] = nx; NV[j + 1] = ny; NV[j + 2] = nz; AV[j] = read(deep, px, py, pz); AV[j + 1] = (nx * px + ny * py + nz * pz) / (Math.hypot(px, py, pz) || 1); AV[j + 2] = po; vid[k] = n++
+  }
+  if (n) for (let z = 1; z <= CH; z++) for (let y = 1; y <= CH; y++) for (let x = 1; x <= CH; x++) {
+    const gx = cx + x - 1, gy = cy + y - 1, gz = cz + z - 1; if (gx > N - 2 || gy > N - 2 || gz > N - 2) continue; const a = (gz * N + gy) * N + gx, s = d[a] > 0, k = (z * CC + y) * CC + x
+    if (s !== d[a + 1] > 0) m = quad(m, k - CC - CC * CC, k - CC * CC, k, k - CC, s); if (s !== d[a + N] > 0) m = quad(m, k - 1 - CC * CC, k - 1, k, k - CC * CC, s); if (s !== d[a + NN] > 0) m = quad(m, k - 1 - CC, k - CC, k, k - 1, s)
+  }
+  let o = chunks[id]; if (!m) { if (o) o.visible = false; return }
+  if (!o || o.userData.nv < n || o.userData.ni < m) {
+    const nv = Math.ceil(n * 1.5) + 80, ni = Math.ceil(m * 1.5) + 400, ge = new THREE.BufferGeometry(), mk = (S, k) => { const b = new THREE.BufferAttribute(S, k); b.setUsage(THREE.DynamicDrawUsage); return b }
+    ge.setAttribute('position', mk(new Float32Array(nv * 3), 3)); ge.setAttribute('normal', mk(new Float32Array(nv * 3), 3)); ge.setAttribute('aA', mk(new Float32Array(nv * 3), 3)); ge.setIndex(mk(new Uint16Array(ni), 1))
+    ge.computeBoundingSphere(); ge.boundingSphere.center.set(cx + CH / 2 - HALF, cy + CH / 2 - HALF, cz + CH / 2 - HALF); ge.boundingSphere.radius = CH * 0.87 + 2
+    if (o) { o.geometry.dispose(); o.geometry = ge } else { o = chunks[id] = new THREE.Mesh(ge, mat); o.castShadow = o.receiveShadow = true; planet.add(o) } o.userData = { nv, ni }
+  }
+  const ge = o.geometry, put = (b, S, k) => { b.array.set(S.subarray(0, k)); b.clearUpdateRanges(); b.addUpdateRange(0, k); b.needsUpdate = true }
+  put(ge.attributes.position, PV, n * 3); put(ge.attributes.normal, NV, n * 3); put(ge.attributes.aA, AV, n * 3); put(ge.index, XV, m); ge.setDrawRange(0, m); o.visible = true
+}
+function quad(m, o, p, r, t, fl) { const a = vid[o], b = vid[p], c = vid[r], e = vid[t]; if (a < 0 || b < 0 || c < 0 || e < 0) return m; XV[m] = a; XV[m + 3] = a; if (fl) { XV[m + 1] = b; XV[m + 2] = c; XV[m + 4] = c; XV[m + 5] = e } else { XV[m + 1] = c; XV[m + 2] = b; XV[m + 4] = e; XV[m + 5] = c } return m + 6 }
+
+// ── the sea: a shell that only holds water where it can flow to. Dig inland and the pit stays dry; break through to
+//    the sea and it pours in and rises ──
+const S = { full: null, dep: null, den: null, open: null, V: null, nb: [], tri: null, vt: [], n: 0, fill: new Set(), dt: new Set() }
+function seaInit() {
+  const g0 = new THREE.IcosahedronGeometry(1, 38), P = g0.attributes.position.array, map = new Map(), V = [], T = new Uint32Array(P.length / 3)
+  for (let i = 0; i < T.length; i++) { const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2], k = Math.round(x * 4000) * 67108864 + Math.round(y * 4000) * 8192 + Math.round(z * 4000); let v = map.get(k); if (v === undefined) { v = V.length / 3; map.set(k, v); V.push(x, y, z); S.nb.push([]); S.vt.push([]) } T[i] = v }
+  for (let t = 0; t < T.length; t += 3) for (let c = 0; c < 3; c++) { const a = T[t + c], b = T[t + (c + 1) % 3]; if (!S.nb[a].includes(b)) S.nb[a].push(b); if (!S.nb[b].includes(a)) S.nb[b].push(a); S.vt[a].push(t / 3) }
+  S.n = V.length / 3; S.V = new Float32Array(V); S.tri = T; S.full = new Float32Array(S.n); S.dep = new Float32Array(S.n); S.den = new Float32Array(S.n); S.open = new Uint8Array(S.n)
+  for (let v = 0; v < S.n; v++) { probe(v); S.full[v] = S.open[v] ? 1 : 0 }
+  const ge = new THREE.BufferGeometry(); ge.setAttribute('position', new THREE.BufferAttribute(P, 3)); S.attr = new THREE.BufferAttribute(new Float32Array(T.length * 3), 3); S.attr.setUsage(THREE.DynamicDrawUsage); ge.setAttribute('w', S.attr)
+  for (let t = 0; t < T.length / 3; t++) corner(t)
+  sea = new THREE.Mesh(ge, new THREE.ShaderMaterial({ transparent: true, uniforms: { t: { value: 0 }, l: { value: new THREE.Vector3() }, k: { value: 0 } },
+    vertexShader: `attribute vec3 w;varying vec3 n,p,o,W;void main(){vec3 a=normalize(position);o=a*${SEA.toFixed(1)};W=w;n=normalize(normalMatrix*a);vec4 q=modelViewMatrix*vec4(a*(${SEA.toFixed(1)}-(1.-w.x)*(w.z+.8)),1.);p=q.xyz;gl_Position=projectionMatrix*q;}`,
+    fragmentShader: N3 + `uniform float t;uniform vec3 l;varying vec3 n,p,o,W;void main(){
+      if(W.x<.02)discard;vec3 v=normalize(-p);float a=n3(o*.55+vec3(t*.16,0.,t*.1)),b=n3(o*.9-vec3(0.,t*.2,t*.12)+7.),big=n3(o*.16);
+      vec3 N=normalize(n+(vec3(a,b,a*b*2.)-.5)*.16);float df=clamp(dot(N,l)*.75+.42,0.,1.1);
+      vec3 c=mix(vec3(.47,.86,.80),vec3(.20,.62,.76),smoothstep(.2,2.6,W.z+a*.8));c=mix(c,vec3(.13,.42,.68),smoothstep(2.,7.,W.z+big*2.5));
+      c*=mix(vec3(.50,.46,.72),vec3(1.06,1.03,.98),df);c+=pow(1.-max(0.,dot(n,v)),3.)*vec3(.32,.42,.50)*.8;c+=smoothstep(.86,1.,dot(reflect(-l,n),v))*smoothstep(.62,.74,n3(o.zxy*2.4+o.yzx*.7+vec3(t*.7,0.,t*.4)))*vec3(1.,.97,.88)*.26;
+      float sh=W.y+(a-.5)*.16;float f=smoothstep(-.17,-.07,sh);float ring=smoothstep(.10,.03,abs(fract(-sh*2.6-t*.16)-.5)-.0)*smoothstep(-.85,-.3,sh)*smoothstep(-.10,-.22,sh)*.32;
+      float rush=smoothstep(.98,.55,W.x)*(.45+.55*smoothstep(.35,.6,b));c=mix(c,vec3(.97,1.,.97),clamp(f*.75+ring+rush*.8,0.,.95)*mix(.55,1.,df));
+      gl_FragColor=vec4(c,mix(.62,.95,smoothstep(.1,4.,W.z))+f*.3);}` })); sea.frustumCulled = false; planet.add(sea)
+}
+function probe(v) { const x = S.V[v * 3], y = S.V[v * 3 + 1], z = S.V[v * 3 + 2], s = at(x * SEA, y * SEA, z * SEA); S.den[v] = s; S.open[v] = s < -0.01 ? 1 : 0; let k = 0; if (s < 0) for (k = 0.5; k < 14; k += 0.5) { const r = SEA - k; if (at(x * r, y * r, z * r) > 0) break } S.dep[v] = k }
+function corner(t) { const a = S.tri[t * 3], b = S.tri[t * 3 + 1], c = S.tri[t * 3 + 2], w = S.attr.array; let s = 0, n = 0; for (const v of [a, b, c]) if (S.open[v]) { s += S.full[v]; n++ } const mean = n ? s / n : 0; let j = t * 9; for (const v of [a, b, c]) { w[j++] = S.open[v] ? S.full[v] : mean; w[j++] = S.den[v]; w[j++] = S.dep[v] } }
+function seaTouch(x, y, z, r) {        // the land changed here: which parts of the shell are open now?
+  const l = Math.hypot(x, y, z); if (Math.abs(l - SEA) > r + 14) return; const R2 = (r + 1.6) ** 2
+  for (let v = 0, j = 0; v < S.n; v++, j += 3) { const X = S.V[j], Y = S.V[j + 1], Z = S.V[j + 2], t = clamp(X * x + Y * y + Z * z, SEA - 14, SEA), a = X * t - x, b = Y * t - y, c = Z * t - z; if (a * a + b * b + c * c > R2) continue; probe(v); if (!S.open[v]) { S.full[v] = 0; S.fill.delete(v) } else if (S.full[v] < 1) S.fill.add(v); for (const q of S.vt[v]) S.dt.add(q) }
+}
+function seaFlow(dt) {
+  over = 0; for (const v of S.fill) { let m = 0; for (const b of S.nb[v]) if (S.open[b] && S.full[b] > m) m = S.full[b]; if (m < 0.03) continue; const was = S.full[v], n = Math.min(1, was + Math.max(0, m - was) * 7 * dt + (m > 0.6 ? 0.5 * dt : 0)); if (n === was) continue; S.full[v] = n; over++; if (n >= 1) S.fill.delete(v); for (const q of S.vt[v]) S.dt.add(q) }
+  if (!S.dt.size) return; let lo = 1e9, hi = 0; for (const t of S.dt) { corner(t); if (t < lo) lo = t; if (t > hi) hi = t } S.dt.clear(); S.attr.clearUpdateRanges(); S.attr.addUpdateRange(lo * 9, (hi - lo + 1) * 9); S.attr.needsUpdate = true
+}
+
+function column(mx0, my0, g) {
+  aim(mx0, my0, g); const r = tool.r0, b = O.dot(D), h = b * b - O.lengthSq() + r * r, t = h > 0 ? -b - Math.sqrt(h) : -b, x = O.x + D.x * t, y = O.y + D.y * t, z = O.z + D.z * t, l = Math.hypot(x, y, z) || 1, n = [x / l, y / l, z / l], e = clamp(ground(n), CORE, 38); return { x: n[0] * e, y: n[1] * e, z: n[2] * e }
+}
+function aim(mx0, my0, g) { O.copy(cam.position); D.set(mx0 / g.w * 2 - 1, 1 - my0 / g.h * 2, 0.5).unproject(cam).sub(O).normalize(); O.sub(planet.position); QI.copy(planet.quaternion).invert(); O.applyQuaternion(QI); D.applyQuaternion(QI) }
+const O = new THREE.Vector3(), D = new THREE.Vector3(), QI = new THREE.Quaternion()
+function ray(mx0, my0, g, turn = false) {                      // step along the view until the density turns solid
+  aim(mx0, my0, g); const b = O.dot(D), c = O.lengthSq() - 41 * 41, h = b * b - c; if (h < 0) return null
+  for (let t = -b - Math.sqrt(h), e = -b + Math.sqrt(h); t < e; t += 0.35) {
+    const x = O.x + D.x * t, y = O.y + D.y * t, z = O.z + D.z * t; if (x * x + y * y + z * z < BALL * BALL) return { x, y, z, core: true }
+    if (at(x, y, z) > 0) { let lo = t - 0.35, hi = t; for (let i = 0; i < 6; i++) { const m = (lo + hi) / 2; at(O.x + D.x * m, O.y + D.y * m, O.z + D.z * m) > 0 ? hi = m : lo = m } if (hi > -b && turn) return inward(-b) || { x: O.x + D.x * hi, y: O.y + D.y * hi, z: O.z + D.z * hi }; return { x: O.x + D.x * hi, y: O.y + D.y * hi, z: O.z + D.z * hi } }
+  } return turn ? inward(-b) : null
+}
+// the line of sight has passed the middle: from its nearest point go on towards the core
+function inward(t) {
+  const x = O.x + D.x * t, y = O.y + D.y * t, z = O.z + D.z * t, l = Math.hypot(x, y, z); if (l > 17.5) return null
+  for (let r = l; r > CORE - 0.2; r -= 0.25) { const k = r / l; if (at(x * k, y * k, z * k) > 0) return { x: x * k, y: y * k, z: z * k } } const k = BALL / l; return seen ? null : { x: x * k, y: y * k, z: z * k, core: true }
+}
+const drop = (s, z) => { s /= z; return (s < 2.4 ? s * s * 0.26 : 1.498 + (s - 2.4) * 1.248) * z }
+function heap(px, py, pz, dt, g) {
+  const top = Math.hypot(px, py, pz) || 1, nx = px / top, ny = py / top, nz = pz / top, lift = Math.max(0, -read(deep, px, py, pz)), size = g.feel.size, T = Math.min(top + 1.1, 37.6), r = 4.6 * size + lift * 0.72, cx = nx * (top - r * 0.5), cy = ny * (top - r * 0.5), cz = nz * (top - r * 0.5), w = 3.6 * g.feel.power * dt / (1 + lift * 0.16)
+  const b = (c) => [Math.max(1, Math.floor(c + HALF - r - 1)), Math.min(N - 2, Math.ceil(c + HALF + r + 1))], [x0, x1] = b(cx), [y0, y1] = b(cy), [z0, z1] = b(cz); let vol = 0
+  for (let z = z0; z <= z1; z++) for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const X = x - HALF, Y = y - HALF, Z = z - HALF, l = Math.hypot(X, Y, Z), a = X * nx + Y * ny + Z * nz; if (l < CORE || a < 4) continue; const s = Math.sqrt(Math.max(0, l * l - a * a)); if (s > r) continue
+    const v = clamp((T - drop(s, size) - l) * 0.4, -1, 1), i = (z * N + y) * N + x, was = d[i]; if (v <= was) continue; const n = Math.min(v, was + w); if (was <= 0 && n > -0.3) poured[i] = Math.max(0.6, g.t); d[i] = n; if (was <= 0 && n > 0) vol++
+  }
+  touch(x0, x1, y0, y1, z0, z1); return vol
+}
+function fillIn(px, py, pz, dt, g) {
+  const r = 4.8 * g.feel.size, b = (c) => [Math.max(1, Math.floor(c + HALF - r)), Math.min(N - 2, Math.ceil(c + HALF + r))], [x0, x1] = b(px), [y0, y1] = b(py), [z0, z1] = b(pz), w = 4.4 * g.feel.power * dt; let vol = 0
+  for (let z = z0; z <= z1; z++) for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const X = x - HALF, Y = y - HALF, Z = z - HALF, f = 1 - ((X - px) ** 2 + (Y - py) ** 2 + (Z - pz) ** 2) / (r * r); if (f <= 0) continue; const l = Math.hypot(X, Y, Z), i = (z * N + y) * N + x, was = d[i], v = clamp(Math.min((deep[i] + 0.3) * 0.34, (l - CORE) * 0.5), -1, 1); if (v <= was) continue
+    const n = Math.min(v, was + f * w); if (was <= 0 && n > -0.3) poured[i] = Math.max(0.6, g.t); d[i] = n; if (was <= 0 && n > 0) vol++
+  }
+  touch(x0, x1, y0, y1, z0, z1); return vol
+}
+function touch(x0, x1, y0, y1, z0, z1) {
+  for (let z = Math.floor((z0 - 2) / CH); z <= Math.floor((z1 + 2) / CH); z++) for (let y = Math.floor((y0 - 2) / CH); y <= Math.floor((y1 + 2) / CH); y++) for (let x = Math.floor((x0 - 2) / CH); x <= Math.floor((x1 + 2) / CH); x++) if (x >= 0 && y >= 0 && z >= 0 && x < NC && y < NC && z < NC) dirty.add((z * NC + y) * NC + x)
+  tool.sea = true
+}
+function scoop(px, py, pz, dt, g) {
+  const r = 4.3 * g.feel.size * (1 + 0.3 * K.smooth(7, 14, read(deep, px, py, pz))), rr = r * r, x0 = Math.max(1, Math.floor(px + HALF - r)), x1 = Math.min(N - 2, Math.ceil(px + HALF + r)), y0 = Math.max(1, Math.floor(py + HALF - r)), y1 = Math.min(N - 2, Math.ceil(py + HALF + r)), z0 = Math.max(1, Math.floor(pz + HALF - r)), z1 = Math.min(N - 2, Math.ceil(pz + HALF + r)), w = 4 * g.feel.power * dt; let vol = 0
+  for (let z = z0; z <= z1; z++) for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const X = x - HALF, Y = y - HALF, Z = z - HALF, f = 1 - ((X - px) ** 2 + (Y - py) ** 2 + (Z - pz) ** 2) / rr; if (f <= 0) continue
+    const i = (z * N + y) * N + x, was = d[i]; const n = Math.max(-1, was - f * w / (1 + Math.max(0, deep[i]) * 0.05)); if (n === was) continue; if (n < -0.6) poured[i] = 0          // deeper is harder
+    d[i] = n; if ((was > 0) !== (n > 0)) vol++
+  }
+  touch(x0, x1, y0, y1, z0, z1); return vol
+}
+const BITC = LAYERS.map(([, h]) => [h, K.shade(h, 0.16), K.shade(h, -0.18)].map((c) => new THREE.Color(c.replace(/,1\)$/, ')').replace('rgba', 'rgb')))), TURF = [new THREE.Color('#86b84f'), new THREE.Color('#a8cf62')], EARTH = [new THREE.Color('#d69a68'), new THREE.Color('#c58453')], EMBER = [new THREE.Color('#ffb347'), new THREE.Color('#ff7a2e')]
+function toss(p, n, sp, cols, spread = 1.6, life = 1.7) { const l = Math.hypot(p.x, p.y, p.z) || 1, ux = p.x / l, uy = p.y / l, uz = p.z / l; for (let i = 0; i < n; i++) { if (bits.length > 410) return; let ax = rand(-1, 1), ay = rand(-1, 1), az = rand(-1, 1); const e = Math.hypot(ax, ay, az) || 1; ax /= e; ay /= e; az /= e; const s = rand(0.35, 1) * sp; bits.push({ x: p.x + ax * spread + ux * 0.5, y: p.y + ay * spread + uy * 0.5, z: p.z + az * spread + uz * 0.5, vx: (ux * 1.25 + ax * 0.7) * s, vy: (uy * 1.25 + ay * 0.7) * s, vz: (uz * 1.25 + az * 0.7) * s, r: rand(0.12, 0.40), t: 0, l: life * rand(0.75, 1.1), a: rand(6), c: K.pick(cols) }) } }
+
+const QA = new THREE.Quaternion(), AX = new THREE.Vector3()
+function turnBy(x, y) { const w = Math.hypot(x, y); if (w < 1e-6) return; AX.set(x / w, y / w, 0); q.premultiply(QA.setFromAxisAngle(AX, w)).normalize() }
+function update(dt, g) {
+  const p = g.p; if (p.wheel) zoomT = clamp(zoomT * (1 + clamp(p.wheel, -90, 90) * 0.0011), home * 0.56, home * 1.4); zoomV = damp(zoomV, zoomT, 6, dt)
+  // the button pressed last works; letting it go gives the other one its turn
+  const down = p.l || p.r; if (p.lp) hand = -1; if (p.rp) hand = 1; if (!down) hand = 0; else if (hand < 0 ? !p.l : !p.r) hand = p.l ? -1 : 1
+  if (g.frame !== lastFrame || p.lp || p.rp) { const fresh = (p.lp || p.rp) && !grab && !tool.held; if (fresh || !grab) { const h = ray(p.x, p.y, g, hand < 0 && !fresh); if (fresh) { grab = !h; hit = h; if (h) { tool.x = h.x; tool.y = h.y; tool.z = h.z } } else if (h || !down) hit = h
+    if (hand <= 0) tool.heap = false
+    else if (!grab && hit) { if (!tool.heap && !hit.core && read(deep, hit.x, hit.y, hit.z) < 1.1) { tool.heap = true; tool.r0 = Math.hypot(hit.x, hit.y, hit.z) } if (tool.heap) hit = column(p.x, p.y, g); else hit.core = false } } lastFrame = g.frame } tool.held = down; if (!down) grab = false
+  // take the sky to turn the planet: it follows the hand exactly, and keeps its swing when you let go
+  const k = 1.15 * Math.tan(cam.fov * Math.PI / 360) * zoomV / (30 * g.h / 2), dx = p.x - spin.lx, dy = p.y - spin.ly; spin.lx = p.x; spin.ly = p.y
+  if (grab) { turnBy(dy * k, dx * k); spin.x = damp(spin.x, clamp(dy * k / dt, -7, 7), 14, dt); spin.y = damp(spin.y, clamp(dx * k / dt, -7, 7), 14, dt) } else { const kx = g.key('KeyW', 'ArrowUp') - g.key('KeyS', 'ArrowDown'), ky = g.key('KeyA', 'ArrowLeft') - g.key('KeyD', 'ArrowRight'); spin.x = damp(spin.x, kx * 1.5, kx ? 5 : 1.5, dt); spin.y = damp(spin.y, ky * 1.5, ky ? 5 : 1.5, dt); turnBy(spin.x * dt, spin.y * dt) }
+  const w = Math.hypot(spin.x, spin.y); planet.quaternion.copy(q)
+  const act = !grab && hit && !hit.core ? hand : 0; if (act && !tool.was) give.kick(act < 0 ? -7 : 3.5); tool.was = act; give.step(dt); planet.position.set(0, 0, give.x); beat.step(dt)
+  tool.on = damp(tool.on, act, 14, dt); press.to = act ? 1 : 0; press.step(dt); if (hit) { const s = act ? 26 : 45; tool.x = damp(tool.x, hit.x, s, dt); tool.y = damp(tool.y, hit.y, s, dt); tool.z = damp(tool.z, hit.z, s, dt) }
+  if (act) work(act, dt, g)
+  else if (hand && hit && hit.core && !grab && A.limit('core', 420)) { beat.kick(9); A.tone({ f: 98, f2: 74, g: 0.2, d: 0.5, send: 0.6 }); toss({ x: hit.x, y: hit.y, z: hit.z }, 7, 13, EMBER, 1.2, 1.3) }
+  if (!seen && hit && hit.core) { seen = true; beat.kick(14); for (let i = 0; i < 5; i++) A.pluck([0, 2, 4, 5, 7][i], { when: i * 0.11, g: 0.11, d: 1.2, send: 0.7, base: 262 }); toss({ x: hit.x, y: hit.y, z: hit.z }, 22, 17, EMBER, 1.6, 1.8); g.say('You reached the core. It is still warm.') }
+  rockS.set(act ? 0.07 : 0, act < 0 ? 330 - clamp(tool.dep || 0, 0, 16) * 9 : 520); spinS.set(clamp(w * 0.01, 0, 0.026), 300 + w * 90)
+  fall(dt, g); combo = Math.max(0, combo - dt * 1.1); for (const c of clouds) c.a += c.v * dt
+}
+function work(act, dt, g) {
+  const { x, y, z } = tool, v = act < 0 ? scoop(x, y, z, dt, g) : tool.heap ? heap(x, y, z, dt, g) : fillIn(x, y, z, dt, g); if (!v) return
+  const dep = tool.dep = read(deep, tool.x, tool.y, tool.z), n = layerAt(dep); tool.acc += v * 0.11; const k = Math.min(4, tool.acc | 0); tool.acc -= k; if (tool.acc > 4) tool.acc = 4
+  if (act < 0) toss(tool, k, 13, dep < 0.9 ? [...TURF, ...BITC[0]] : poured[I(Math.round(tool.x + HALF), Math.round(tool.y + HALF), Math.round(tool.z + HALF))] ? EARTH : BITC[n]); else toss(tool, Math.min(2, k), 6, EARTH)
+  // soft on top, stonier further down
+  if (A.limit('d', 64)) { const s = clamp(dep / 14); if (act < 0) { A.hit({ f: rand(300, 700) * (1 + s * 0.5), f2: 170, q: 0.8 + s, g: 0.15, d: 0.085 - s * 0.03 }); if (n >= 3 && Math.random() < 0.4) A.tone({ f: rand(210, 330), f2: 160, g: 0.045, d: 0.06, type: 'triangle' }) } else A.hit({ f: rand(420, 820), f2: 260, q: 0.8, g: 0.1, d: 0.08 }) }
+  if (act < 0 && n > deepest && n > 1) { deepest = n; A.pluck(n, { base: 196, g: 0.08, d: 0.9, send: 0.6 }) }
+  g.shake(0.007)
+}
+// everything loose falls towards the middle of the planet
+function fall(dt, g) {
+  for (let i = bits.length - 1; i >= 0; i--) {
+    const b = bits[i]; b.t += dt; if (b.t > b.l) { bits[i] = bits[bits.length - 1]; bits.pop(); continue } b.a += dt * 5; const l = Math.hypot(b.x, b.y, b.z) || 1, ux = b.x / l, uy = b.y / l, uz = b.z / l; b.vx -= ux * 24 * dt; b.vy -= uy * 24 * dt; b.vz -= uz * 24 * dt; b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt
+    if (b.t > 0.12 && (l < BALL || at(b.x, b.y, b.z) > 0)) { const e = b.vx * ux + b.vy * uy + b.vz * uz; if (e < 0) { b.vx = (b.vx - ux * e * 1.4) * 0.6; b.vy = (b.vy - uy * e * 1.4) * 0.6; b.vz = (b.vz - uz * e * 1.4) * 0.6 } b.x += ux * 0.1; b.y += uy * 0.1; b.z += uz * 0.1 }
+  }
+  const slow = g.frame % 4 === 0
+  for (let i = props.length - 1; i >= 0; i--) {
+    const o = props[i], n = o.n
+    if (o.on) {
+      if (Math.abs(o.sp.x - 1) > 0.001 || Math.abs(o.sp.v) > 0.01) { o.sp.step(dt); propsMove = true }
+      if (!slow || !tool.was) continue; const r = o.r - 0.35
+      if (at(n[0] * r, n[1] * r, n[2] * r) < 0) { o.on = 0; o.x = n[0] * o.r; o.y = n[1] * o.r; o.z = n[2] * o.r; o.vx = n[0] * 7 + rand(-2, 2); o.vy = n[1] * 7 + rand(-2, 2); o.vz = n[2] * 7 + rand(-2, 2); o.t = 0; o.w = rand(-5, 5); o.tilt = 0; if (A.limit('hop', 70)) A.tone({ f: 260, f2: 420, g: 0.06, d: 0.09 }) }
+      else if (at(n[0] * (o.r + 0.7), n[1] * (o.r + 0.7), n[2] * (o.r + 0.7)) > 0 && o.r < 39) { o.r += 0.3; o.sp.kick(1.6); propsMove = true }
+      continue
+    }
+    propsMove = true; o.sp.step(dt); o.t += dt; o.tilt += o.w * dt; const l = Math.hypot(o.x, o.y, o.z) || 1, ux = o.x / l, uy = o.y / l, uz = o.z / l; o.vx -= ux * 20 * dt; o.vy -= uy * 20 * dt; o.vz -= uz * 20 * dt; o.x += o.vx * dt; o.y += o.vy * dt; o.z += o.vz * dt
+    if (o.t > 0.2 && (l < BALL || at(o.x, o.y, o.z) > 0)) { const e = o.vx * ux + o.vy * uy + o.vz * uz; if (e < -3 && A.limit('drop', 60)) A.hit({ f: 420, f2: 160, q: 1, g: 0.07, d: 0.06 }); if (e < 0) { o.vx = (o.vx - ux * e * 1.35) * 0.7; o.vy = (o.vy - uy * e * 1.35) * 0.7; o.vz = (o.vz - uz * e * 1.35) * 0.7 } o.x += ux * 0.12; o.y += uy * 0.12; o.z += uz * 0.12; o.w *= 0.7 }
+    if (o.t > 2.6) { o.s *= Math.exp(-6 * dt); if (o.s < 0.05) props.splice(i, 1) }
+  }
+  // a freed crystal hops out, floats up and joins the ring around the planet
+  const look = g.frame % 3 === 0 && tool.was < 0
+  for (const o of gems) {
+    if (o.on === 0) { if (look && at(o.x, o.y, o.z) < -0.05) { const l = Math.hypot(o.x, o.y, o.z), s = 15 / l; o.on = 1; o.t = 0; o.vx = o.x * s + rand(-3, 3); o.vy = o.y * s + rand(-3, 3); o.vz = o.z * s + rand(-3, 3); combo += 1; if (A.limit('gem', 45)) A.pluck(Math.min(13, combo | 0), { g: 0.1 }) } continue }
+    if (o.on === 3) continue
+    o.t += dt; o.a += dt * 6
+    if (o.on === 1) { const l = Math.hypot(o.x, o.y, o.z) || 1, k = o.t > 0.45 ? 60 : -16; o.vx = (o.vx + o.x / l * k * dt) * (1 - 1.4 * dt); o.vy = (o.vy + o.y / l * k * dt) * (1 - 1.4 * dt); o.vz = (o.vz + o.z / l * k * dt) * (1 - 1.4 * dt); o.x += o.vx * dt; o.y += o.vy * dt; o.z += o.vz * dt; if (l > 36) { o.on = 2; o.t = 0; toHalo(o) } }
+    else { const e = 1 - Math.exp(-dt * Math.min(9, 1.5 + o.t * 5)); o.x += (o.tx - o.x) * e; o.y += (o.ty - o.y) * e; o.z += (o.tz - o.z) * e; if (o.t > 2.2) { o.on = 3; o.x = o.tx; o.y = o.ty; o.z = o.tz } }
+  }
+}
+const V1 = new THREE.Vector3(), V2 = new THREE.Vector3(), Q1 = new THREE.Quaternion(), Q2 = new THREE.Quaternion(), UP = new THREE.Vector3(0, 1, 0), FW = new THREE.Vector3(0, 0, 1), RT = new THREE.Vector3(1, 0, 0), COL = GEM.map((h) => new THREE.Color(h))
+function toHalo(o) { V1.set(o.x, o.y, o.z).applyQuaternion(planet.quaternion).applyQuaternion(Q1.copy(halo.quaternion).invert()); o.x = V1.x; o.y = V1.y; o.z = V1.z; const a = Math.atan2(V1.z, V1.x) + rand(-0.5, 0.5), r = 42.5 + rand(4.5); o.tx = Math.cos(a) * r; o.tz = Math.sin(a) * r; o.ty = rand(-0.5, 0.5); o.slot = gemN++; if (gemN % 25 === 0) K.g.say(gemN + ' crystals circle your planet') }
+
+function resize(g) { if (!R) return; R.setPixelRatio(g.dpr); R.setSize(g.w, g.h, false); cam.aspect = g.w / g.h; cam.updateProjectionMatrix(); const was = home; home = 107 * Math.max(1, 1.12 / cam.aspect); zoomT *= home / was; zoomV *= home / was }
+const dirSun = new THREE.Vector3()
+function render(ctx, g) {
+  if (dirty.size) { for (const id of dirty) mesh(id); dirty.clear() }
+  if (tool.sea) { tool.sea = false; seaTouch(tool.x, tool.y, tool.z, 4.3 * g.feel.size * (hand > 0 ? 2.4 : 1) + 1) } seaFlow(Math.min(g.rdt, 0.05))
+  cam.position.set(g.sx * 0.03, 7 + g.sy * 0.03, zoomV); cam.lookAt(0, -0.8, 0); cam.updateMatrixWorld(); dirSun.copy(sun.position).normalize().transformDirection(cam.matrixWorldInverse)
+  const T = g.t; sea.material.uniforms.t.value = core.material.uniforms.t.value = mat.userData.tm.value = T; sea.material.uniforms.l.value.copy(dirSun); air.material.uniforms.l.value.copy(dirSun); core.material.uniforms.k.value = mat.userData.pulse.value = clamp(beat.x, -0.6, 2); core.scale.setScalar(1 + clamp(beat.x, -1, 2) * 0.02); coreL.intensity = 420 * (1 + 0.06 * Math.sin(T * 1.6) + clamp(beat.x, 0, 2) * 0.4); stars.rotation.y = T * 0.004
+  const mt = T * 0.05 + 0.6; moon.position.set(Math.cos(mt) * 60, 21 + Math.sin(mt * 0.7) * 5, -34 + Math.sin(mt) * 22); moon.rotation.y = T * 0.1
+  for (const c of clouds) { V1.set(Math.cos(c.a) * Math.cos(c.i), Math.sin(c.i), Math.sin(c.a) * Math.cos(c.i)); c.c.position.copy(V1).multiplyScalar(c.r); c.c.quaternion.setFromUnitVectors(UP, V1); V2.copy(c.c.position); const front = V2.z > 0; V2.project(cam); const far = Math.hypot((V2.x * 0.5 + 0.5) * g.w - g.p.x, (0.5 - V2.y * 0.5) * g.h - g.p.y) / (g.h * 0.16); c.o = damp(c.o, front && !grab ? clamp(far * 1.4 - 0.75, 0.12, 0.96) : 0.96, 7, g.rdt); c.c.material.opacity = c.o; c.c.castShadow = c.o > 0.5 }
+  if (propsMove) {
+    propsMove = false; const cnt = { pine: 0, oak: 0, hut: 0, rock: 0 }
+    for (const o of props) { const m = propM[o.k], i = cnt[o.k]++; if (i >= 260) continue; if (o.on) dummy.position.set(o.n[0] * o.r, o.n[1] * o.r, o.n[2] * o.r); else dummy.position.set(o.x, o.y, o.z); V1.copy(dummy.position).normalize(); dummy.quaternion.setFromUnitVectors(UP, V1).multiply(Q2.setFromAxisAngle(UP, o.a)); if (!o.on) dummy.quaternion.multiply(Q2.setFromAxisAngle(RT, o.tilt)); const e = clamp(o.sp.x, 0.6, 1.4); dummy.scale.set(o.s * (2 - e), o.s * e, o.s * (2 - e)); dummy.updateMatrix(); m.setMatrixAt(i, dummy.matrix) }
+    for (const k in cnt) { propM[k].count = Math.min(260, cnt[k]); propM[k].instanceMatrix.needsUpdate = true }
+  }
+  let a = 0, b = 0; for (const o of gems) { const far = o.on >= 2, m = far ? haloM : gemM, i = far ? b++ : a++; if (i >= 700) continue; dummy.position.set(o.x, o.y, o.z); dummy.rotation.set(o.a, o.a * 0.6, 0); dummy.scale.setScalar(o.on === 0 ? o.s * 0.95 : o.on === 1 ? o.s * 1.15 : o.s * lerp(1.15, 0.72, clamp(o.t / 2))); dummy.updateMatrix(); m.setMatrixAt(i, dummy.matrix); m.setColorAt(i, COL[o.k]) }
+  gemM.count = Math.min(700, a); haloM.count = Math.min(700, b); gemM.instanceMatrix.needsUpdate = gemM.instanceColor.needsUpdate = haloM.instanceMatrix.needsUpdate = haloM.instanceColor.needsUpdate = true; halo.rotation.y = T * 0.05
+  for (let i = 0; i < bits.length; i++) { const o = bits[i]; dummy.position.set(o.x, o.y, o.z); dummy.rotation.set(o.a, o.a * 0.7, 0); dummy.scale.setScalar(o.r * clamp((o.l - o.t) * 4)); dummy.updateMatrix(); bitM.setMatrixAt(i, dummy.matrix); bitM.setColorAt(i, o.c) } bitM.count = bits.length; bitM.instanceMatrix.needsUpdate = bitM.instanceColor.needsUpdate = true
+  ringM.visible = !!hit && !hit.core && !grab
+  if (ringM.visible) { const { x, y, z } = tool; V1.set(at(x - 1.6, y, z) - at(x + 1.6, y, z), at(x, y - 1.6, z) - at(x, y + 1.6, z), at(x, y, z - 1.6) - at(x, y, z + 1.6)); if (V1.lengthSq() < 1e-6) V1.set(x, y, z); V1.normalize(); V2.copy(cam.position).sub(planet.position).applyQuaternion(Q2.copy(planet.quaternion).invert()).normalize(); V1.addScaledVector(V2, 0.9).normalize(); ringM.quaternion.slerp(Q1.setFromUnitVectors(FW, V1), 1 - Math.exp(-16 * g.rdt)); ringM.position.set(x + V1.x * 0.35, y + V1.y * 0.35, z + V1.z * 0.35); ringM.scale.setScalar(4.3 * g.feel.size * (0.84 - press.x * 0.12 + Math.sin(T * 30) * 0.015 * Math.abs(tool.on))); ringM.material.color.set(hand > 0 ? '#ffd07a' : '#fff4dc') }
+  R.render(scene, cam); ctx.clearRect(0, 0, g.w, g.h); cursor(ctx, g)
+}
+function cursor(ctx, g) {
+  const { x, y } = g.p, sky = grab || !hit; ctx.fillStyle = '#fffaf0'; ctx.strokeStyle = '#1b161399'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y, sky ? 5 : 3.5, 0, TAU); ctx.fill(); ctx.stroke(); if (!sky) return
+  // over the sky the pointer says: turn me
+  const r = grab ? 12 : 15; ctx.lineCap = ctx.lineJoin = 'round'; for (const [c, w] of [['#1b161366', 5], ['#fffaf0', 2.2]]) { ctx.strokeStyle = c; ctx.lineWidth = w; for (let k = 0; k < 4; k++) { const a = k * Math.PI / 2, X = x + Math.cos(a) * r, Y = y + Math.sin(a) * r; ctx.beginPath(); ctx.moveTo(X + Math.cos(a + 2.36) * 5, Y + Math.sin(a + 2.36) * 5); ctx.lineTo(X, Y); ctx.lineTo(X + Math.cos(a - 2.36) * 5, Y + Math.sin(a - 2.36) * 5); ctx.stroke() } }
+}
+let whole = null, rounds = 0
+async function heal(b) {
+  for (let x = 0; x < N; x++) { for (let i = x; i < R3; i += N) { d[i] = whole.d[i]; poured[i] = 0 } for (let y = 0; y < NC; y++) for (let z = 0; z < NC; z++) for (const c of [x - 1, x, x + 1]) if (c >= 0 && c < N) dirty.add((z * NC + y) * NC + (c / CH | 0)); await b.wait(16) }
+  props.length = 0; for (const o of whole.props) props.push({ ...o, sp: new K.Spring(1, 200, 9) }); gems.length = 0; for (const o of whole.gems) gems.push({ ...o }); gemN = 0; deepest = 0; seen = false; propsMove = true; S.fill.clear(); for (let v = 0; v < S.n; v++) { probe(v); S.full[v] = S.open[v] ? 1 : 0; for (const t of S.vt[v]) S.dt.add(t) }
+}
+function inland(g, tx, ty) {
+  let best = [tx, ty], bs = 1e9; for (let i = 0; i < 260; i++) { const x = tx + rand(-0.14, 0.14), y = ty + rand(-0.22, 0.22), h = ray(x * g.w, y * g.h, g); if (!h || h.core || Math.hypot(h.x, h.y, h.z) < SEA + 1.6) continue; let wet = 0; for (let v = 0, j = 0; v < S.n; v += 3, j += 9) if (S.full[v] > 0.1 && (S.V[j] * SEA - h.x) ** 2 + (S.V[j + 1] * SEA - h.y) ** 2 + (S.V[j + 2] * SEA - h.z) ** 2 < 60) wet++; const sc = wet + Math.hypot(x - tx, y - ty) * 12; if (sc < bs) { bs = sc; best = [x, y] } } return best
+}
+K.start({
+  id: '10-pocket-planet', title: 'Pocket Planet', line: 'A whole world in your hands. Dig to the glowing core, or raise a mountain.', gl: true, maxDpr: 2, step: 1 / 120, resize,
+  keys: [['Left mouse', 'dig'], ['Right mouse', 'raise'], ['Drag the sky', 'spin the planet'], ['Scroll', 'zoom']],
+  feel: [{ key: 'size', label: 'Hand size', min: 0.5, max: 1.8, value: 1 }, { key: 'power', label: 'Digging speed', min: 0.4, max: 3, value: 1 }, { key: 'shake', label: 'Shake', min: 0, max: 3, value: 1 }],
+  init, update, render,
+  async bot(b, g) {
+    if (!whole) whole = { d: d.slice(), props: props.map((o) => ({ ...o })), gems: gems.map((o) => ({ ...o })) }; else if (++rounds % 4 === 0) await heal(b)
+    const [x, y] = inland(g, 0.46, 0.44); await b.to(x, y, 300); b.down(); await b.to(x + 0.035, y + 0.03, 1000); await b.to(x - 0.02, y + 0.03, 1000); await b.to(x + 0.01, y, 900); await b.to(x + 0.012, y + 0.01, 1700); b.up(); await b.wait(900)
+    await b.to(0.90, 0.5, 450); b.down(); await b.to(0.72, 0.45, 650); b.up(); await b.wait(1300); await b.to(0.42, 0.36, 450); b.down('r'); await b.to(0.45, 0.35, 1500); b.up('r'); await b.wait(700); await b.to(0.90, 0.6, 450); b.down(); await b.to(0.66, 0.5, 600); b.up(); await b.wait(1500)
+  },
+})
+</script></body></html>

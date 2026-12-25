@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Unearth · Ten small worlds</title><meta name="description" content="Brush the dust away, chip the crust, find out what lies here."><meta name="theme-color" content="#15110f"><link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="kit.css"></head><body>
+<script src="kit.js"></script>
+<script>
+'use strict'
+const { clamp, lerp, damp, rand, randi, TAU, audio: A } = K
+/* A slab of ground close up, in three layers you can tell apart at a glance: pale loose dust, dark crust that comes off
+   plate by plate, and something old that shines. Dust lives on a coarse grid and flows. Crust and relic are drawn once,
+   twice as fine; a small table (st) tells the shader which plates are still there. */
+const HR = 2, GS = 27, PN = 1024, GOAL = 0.93, BR = 23
+let W, H, N, W2, H2, S = 1, ox = 0, oy = 0, sh, cur, nxt, work, T, tD, tG, tB, tP, y0d = 0, y1d = 0, plateDirty = false
+let state = 'dig', st = 0, seen = 0, best = 0, stall = 0, round = 0, dry = 0, told = false, rest = 0, rx = 0, ry = 0, load = 0, hover = -1, chisel = false, swish
+const grains = [], chips = [], puffs = [], motes = [], glints = [], shelf = [], pops = []
+const br = { x: 0, y: 0, px: 0, py: 0, bend: 0, bendy: 0, down: 0 }, ch = { t: 0, x: 0, y: 0, cd: 0, done: true }, fly = { x: 0, y: 0, z: 0, a: 0, up: 0 }
+
+// ── relics: each is a little height function; null means "nothing here" ──
+const dome = (sd, r) => { const t = clamp(-sd / r); return Math.sqrt(1 - (1 - t) * (1 - t)) }
+const RELICS = [
+  { name: 'Ammonite', r: 1, peek: [-0.42, 0.32], f(x, y) { const r = Math.hypot(x, y), a = (Math.atan2(y, x) + r * 0.5 + TAU) % TAU, b = 0.172, ro = Math.exp(-b * (TAU - a)) * 1; if (r > ro || r < 0.02) return r < 0.03 ? [0.3, 0] : null; const u = Math.log(r / ro) / (-TAU * b), f = u - Math.floor(u), hh = Math.sqrt(Math.max(0, 1 - (2 * f - 1) ** 2)) * (0.35 + 0.65 * r), rib = 0.5 + 0.5 * Math.sin((a + Math.floor(u) * TAU) * 15 + (f - 0.5) * 2.2); return [hh * 0.62 * (0.86 + 0.16 * rib) + 0.05, rib * 0.5 + r * 0.5] }, col: ['#5c3350', '#d08a55', '#79c4bb'], shine: 0.7 },
+  { name: 'Trilobite', r: 1, peek: [0.36, -0.5], f(x, y) {
+    const ax = Math.abs(x), hd = (x / 0.72) ** 2 + ((y + 0.34) / 0.6) ** 2, arch = (q) => Math.sqrt(Math.max(0, 1 - q))
+    if (y < -0.34 && hd < 1) { const gl = (x / 0.2) ** 2 + ((y + 0.56) / 0.27) ** 2, ey = ((ax - 0.41) / 0.12) ** 2 + ((y + 0.52) / 0.16) ** 2; return [0.12 + 0.2 * arch(hd) + (gl < 1 ? 0.17 * arch(gl) : 0) + (ey < 1 ? 0.15 * arch(ey) : 0) + (hd > 0.84 ? 0.035 : 0), 0.5 + (gl < 1 ? 0.2 : 0) + (ey < 1 ? -0.45 : 0) + (hd > 0.84 ? 0.3 : 0)] }
+    const u = (y + 0.34 - Math.max(0, ax - 0.17) * 0.3) / 0.082, fr = u - Math.floor(u), rib = arch((2 * fr - 1) ** 2 * 0.95), v = (y + 0.34) / 0.78
+    if (v >= 0 && v < 1) { const hw = 0.58 - 0.17 * v * v + 0.05 * (fr - 0.4); if (ax < 0.17) return [0.2 + 0.17 * arch((ax / 0.18) ** 2) * (0.72 + 0.28 * rib), 0.3 + rib * 0.5]; if (ax < hw) return [0.08 + 0.2 * arch(((ax - 0.17) / (hw - 0.15)) ** 2) * (0.6 + 0.4 * rib), 0.15 + rib * 0.5] }
+    const ta = (x / 0.45) ** 2 + ((y - 0.44) / 0.46) ** 2
+    if (v >= 1 && ta < 1) { const k = 0.16 * (1 - (y - 0.44) / 0.38), w = Math.abs(Math.sin(Math.atan2(y - 0.4, ax) * 7)); return ax < k ? [0.13 + 0.19 * arch((ax / (k + 0.01)) ** 2), 0.4 + rib * 0.4] : [0.07 + 0.18 * arch(ta) * (0.6 + 0.4 * w), 0.15 + w * 0.5] }
+    const q = (y + 0.36) / 0.74, sp = 0.062 * (1 - q) - Math.abs(ax - 0.655 + q * q * 0.1); return q > 0 && q < 1 && sp > 0 ? [0.06 + dome(-sp, 0.05) * 0.12, 0.6] : null
+  }, col: ['#35242d', '#a06a4b', '#f3d09a'], shine: 0.6 },
+  { name: 'Bronze gear', r: 1, peek: [0.6, -0.5], f(x, y) { const r = Math.hypot(x, y), a = Math.atan2(y, x), t = Math.cos(a * 12), ro = 0.84 + 0.12 * clamp(t * 3, -1, 1), hub = r < 0.24, hole = r < 0.1; if (r > ro || hole) return null; const sp = Math.abs(((a / TAU * 5 + 10) % 1) - 0.5) * r * 1.25; if (r < 0.58 && !hub && sp < 0.36 * r * 1.7 - 0.02 && sp < 0.5 * r - 0.055) return null; const ring = r > 0.6 && r < 0.66 ? -0.04 : 0; return [0.24 + (hub ? 0.13 : 0) + ring + dome(r - ro, 0.06) * 0.05, 0.62 + K.noise(x * 6, y * 6) * 0.5 - (ring ? 0.5 : 0) - 0.34 * K.smooth(0.03, 0, ro - r) - (hub && r > 0.215 ? 0.4 : 0)] }, col: ['#2c6f66', '#bd8038', '#f2cb78'], shine: 0.8 },
+  { name: 'Old key', r: 1.34, peek: [-0.5, 0.1], f(x, y) { const rx = x + 0.56, r = Math.hypot(rx, y), box = (cx, cy, w, h) => Math.max(Math.abs(x - cx) - w, Math.abs(y - cy) - h); let sd = Math.abs(r - 0.27) - 0.085; const tre = Math.min(...[0, 1, 2].map((k) => Math.hypot(rx - Math.cos(k * 2.09 + Math.PI) * 0.33, y - Math.sin(k * 2.09 + Math.PI) * 0.33) - 0.13)); sd = Math.min(sd, Math.max(tre, 0.2 - r)); sd = Math.min(sd, box(0.32, 0, 0.62, 0.062), box(0.74, 0.16, 0.06, 0.15), box(0.56, 0.13, 0.05, 0.12), box(0.9, 0.12, 0.045, 0.11), box(-0.22, 0, 0.055, 0.115)); return sd > 0 ? null : [0.1 + dome(sd, 0.075) * 0.26, 0.5 + K.noise(x * 9, y * 9)] }, col: ['#8a4a2c', '#d9a441', '#fff0b4'], shine: 0.9 },
+  { name: 'Fish from an old sea', r: 1.34, peek: [-0.55, 0.05], f(x, y) { const sp = y - Math.sin(x * 2.2) * 0.07; let sd = Math.max(Math.abs(sp) - 0.036, Math.abs(x - 0.06) - 0.7); if (x > -0.42 && x < 0.6) { const k = (x + 0.42) / 1.02, L = 0.36 * Math.sin(Math.PI * (0.16 + k * 0.84)) + 0.04, q = ((x + Math.abs(sp) * 0.42) * 15) % 1, w = Math.abs((q + 1) % 1 - 0.5) / 15; if (Math.abs(sp) < L) sd = Math.min(sd, w - 0.0135) } const hx = (x + 0.63) / 0.27, hy = sp / 0.235, hd = Math.hypot(hx, hy * (1 + 0.3 * (hx + 1))) - 1; sd = Math.min(sd, hd * 0.2); if (Math.hypot(x + 0.68, sp + 0.05) < 0.052) return null; if (hd < 0 && Math.abs(sp - 0.09 - (x + 0.86) * 0.12) < 0.014 && x < -0.68) return null; const tx = x - 0.76; if (tx > -0.04 && tx < 0.22) { const fan = Math.abs(sp) - (0.03 + (tx + 0.04) * 1.05); if (fan < 0 && Math.abs(sp) > (tx - 0.05) * 0.5) sd = Math.min(sd, Math.max(fan, Math.abs(((Math.atan2(sp, tx + 0.1) * 11) % 1 + 1) % 1 - 0.5) * 0.09 - 0.022)) } return sd > 0 ? null : [0.07 + dome(sd, 0.05) * 0.24, 0.55 + K.noise(x * 8, y * 8) * 0.7] }, col: ['#b99a72', '#f0e2c2', '#fffaf0'], shine: 0.25 },
+  { name: 'Sun amulet', r: 1, peek: [0.2, -0.12], f(x, y) { const r = Math.hypot(x, y), a = Math.atan2(y, x), ray = 0.66 + 0.3 * Math.pow(Math.abs(Math.cos(a * 6)), 3); if (r > ray) return null; let hh = r < 0.62 ? 0.2 + Math.sqrt(1 - (r / 0.62) ** 2) * 0.24 : 0.17 * (1 - (r - 0.62) / 0.5); if (r > 0.565 && r < 0.62) hh += 0.09; for (const s of [-1, 1]) { const e = Math.hypot((x - s * 0.21) / 0.11, (y + 0.1) / 0.075); if (e < 1) hh -= 0.1 * (1 - e * e); if (Math.abs(y + 0.23 + 0.5 * (Math.abs(x) - 0.21) ** 2 * 6) < 0.022 && Math.abs(Math.abs(x) - 0.21) < 0.12) hh += 0.05 } if (Math.abs(x) < 0.045 * (1 + (y + 0.1) * 3) && y > -0.1 && y < 0.12) hh += 0.07; const my = 0.23 - x * x * 1.1; if (Math.abs(y - my) < 0.026 && Math.abs(x) < 0.21) hh -= 0.08; return [hh, 0.55 + 0.25 * Math.sin(r * 40) + K.noise(x * 5, y * 5) * 0.5] }, col: ['#b06a22', '#f2b944', '#fff2b8'], shine: 1 },
+]
+
+// ── the picture ──────────────────────────────────────────────────────────
+// D: dust thickness, total height · G: relic height, crust thickness, distance to the plate's edge, plate number
+// B: relic colour and mask · P: per plate: still there, cracked, aimed at, its own tone
+const FRAG = `
+uniform sampler2D D,G,B,P;uniform vec2 res,off,size,grid,sun,shk,rc,tilt;uniform vec4 lift;uniform float head,t,slide,gone,dim,up,band,shine;
+vec2 mir(vec2 u){return 1.-abs(1.-mod(u,2.));}
+vec4 PL(vec2 u){ivec2 s=textureSize(G,0);return texelFetch(P,ivec2(int(texelFetch(G,clamp(ivec2(u*vec2(s)),ivec2(0),s-1),0).a+.5),0),0);}
+float CR(vec4 g,vec4 p){return p.r*g.g*smoothstep(0.,mix(.6,2.2,p.g),g.b);}
+float HT(vec2 u){vec4 d=texture(D,u);float k=smoothstep(.01,.05,d.r);if(k>.99)return d.g;vec4 g=texture(G,u);return mix((gone>.5?-g.r*.45:g.r)+CR(g,PL(u))+max(0.,d.r-.012),d.g,k);}
+vec3 relic(vec3 b,vec3 n,vec3 L,float sd){
+  float d=max(0.,dot(n,L));vec3 r=reflect(vec3(0,0,-1),n);
+  float env=smoothstep(.25,.95,.5+.5*dot(r,normalize(vec3(-.55,-.75,.35))));
+  vec3 c=b*(vec3(1.08,1.,.88)*d*mix(.35,1.,sd)*.74+vec3(.24,.24,.28))+mix(vec3(1.,.96,.88),b*1.3,.6)*env*shine*.31*mix(.4,1.,sd);
+  return c+vec3(1.,.95,.82)*pow(max(0.,dot(r,L)),mix(12.,52.,shine))*(.2+.6*shine)*mix(.15,1.,sd);}
+void main(){
+  vec2 s=v*size,raw=(s-off)/res+shk+vec2(slide,0.);
+  if(slide!=0.&&(raw.x<0.||raw.x>1.)){O=vec4(vec3(.135,.095,.09)*(1.-.5*length(v-.5)),1);return;}
+  vec2 u=mir(raw),c1=1./grid,q=u*grid;vec4 d=texture(D,u),g=texture(G,u),b=texture(B,u),p=PL(u);
+  float k=smoothstep(.01,.05,d.r),e=mix(.6,1.1,k),f=.0045*k;vec2 ex=vec2(e,0)*c1,ey=vec2(0,e)*c1;
+  vec3 n=normalize(vec3(HT(u-ex)-HT(u+ex)+f*(vn(q*2.6)-vn(q*2.6+.7)),HT(u-ey)-HT(u+ey)+f*(vn(q*2.6+9.)-vn(q*2.6+9.7)),.115*e));
+  vec3 L=normalize(vec3(sun,.86));float h=HT(u),sd=1.,jit=fract(52.98*fract(dot(gl_FragCoord.xy,vec2(.0671,.00584))));
+  for(int i=0;i<12;i++){float z=.7+(float(i)+jit)*1.05;sd=min(sd,1.-smoothstep(0.,.07,HT(u+L.xy*z*c1)-h-z*.034));}
+  float ao=0.;for(int i=0;i<4;i++){float a=float(i)*1.571+.6;ao+=max(0.,HT(u+vec2(cos(a),sin(a))*3.4*c1)-h);}ao=1.-min(.55,ao*.62);
+  float dif=max(0.,dot(n,L));vec3 lm=(vec3(1.08,.98,.86)*dif*mix(.30,1.,sd)+vec3(.46,.49,.60)*(.40+.24*n.z))*ao;
+  // cool stone bed, then the relic, then the warm dark crust, then pale dust
+  vec3 col=mix(vec3(.27,.30,.36),vec3(.36,.39,.45),fbm(q*.06))*(.9+.2*vn(q*.8))*lm;
+  col=mix(col,relic(b.rgb,n,L,sd)*ao,b.a*(1.-gone));
+  float w=mix(.9,2.8,p.g),ln=smoothstep(.035,0.,abs(vn(q*.2+p.a*40.)-.5))*smoothstep(.1,.5,p.g);
+  vec3 cr=mix(vec3(.37,.215,.165),vec3(.50,.305,.225),fbm(q*.07+3.))*(.82+.36*p.a)*(.9+.2*vn(q*.9));
+  cr*=(1.+.22*p.b)*mix(.32,1.,smoothstep(0.,w,g.b))*(1.-.6*ln);
+  col=mix(col,cr*lm,p.r*smoothstep(0.,.3,g.b));
+  col=mix(col,mix(vec3(.84,.755,.635),vec3(.915,.84,.725),vn(q*2.1)*.5+vn(q*5.3)*.5)*lm*1.04,k);
+  float gl=b.a*(1.-gone)*(1.-k)*(1.-p.r);
+  col+=vec3(1.,.9,.62)*smoothstep(.09,0.,abs(raw.x*.8+raw.y*.6-band))*gl*.55;
+  vec2 fr=v-.5;col*=1.-.42*smoothstep(.36,.95,length(fr*vec2(1.2,1.)));
+  col*=1.-head*smoothstep(95.,0.,s.y);
+  // the reveal: the ground goes quiet, the find comes up into the light
+  col*=mix(vec3(1),vec3(.30,.245,.27),dim*(1.-gl*.9*(1.-up)));
+  if(lift.z>0.){
+    vec2 m=s-lift.xy;float len=length(m)/size.y,an=atan(m.y,m.x);
+    float ray=(.5+.5*sin(an*9.+t*.4))*(.5+.5*sin(an*14.-t*.55+1.7));
+    float ca=cos(lift.w),sa=sin(lift.w);mat2 inv=mat2(ca,-sa,sa,ca);float a=0.;
+    for(int i=0;i<9;i++){float an2=float(i)*.785;vec2 o=i==8?vec2(0):vec2(cos(an2),sin(an2))*lift.z*3.2*up;a+=texture(B,(rc+inv*(m-vec2(.35,.75)*lift.z*13.*up+o)/lift.z)*c1).a;}
+    col*=1.-.62*a/9.;col+=vec3(1.,.74,.36)*up*dim*(.40*exp(-len*3.4)+ray*.55*exp(-len*2.7));
+    vec2 lq=(rc+inv*m/lift.z)*c1;vec4 lb=texture(B,lq);
+    if(lb.a>0.&&lq.x>0.&&lq.x<1.&&lq.y>0.&&lq.y<1.){
+      vec2 dx=vec2(.6,0)*c1,dy=vec2(0,.6)*c1;vec3 nn=vec3(texture(G,lq-dx).r-texture(G,lq+dx).r,texture(G,lq-dy).r-texture(G,lq+dy).r,.069);
+      nn.xy=mat2(ca,sa,-sa,ca)*nn.xy;nn=normalize(nn);nn=normalize(nn+vec3(tilt,0));
+      vec3 rl=relic(lb.rgb,nn,L,1.);rl+=vec3(1.,.92,.68)*smoothstep(.10,0.,abs(dot(m,vec2(.8,.6))/size.y-(band-.9)))*.55;
+      col=mix(col,rl,smoothstep(.1,.9,lb.a));}
+  }
+  O=vec4(col,1);}`
+
+// ── a new slab, made a little at a time while the old one is being worked on ─────────────
+const blank = () => ({ dust: new Float32Array(N), hard: new Float32Array(N), obj: new Float32Array(N), id: new Uint16Array(N), geo: new Float32Array(W2 * H2 * 4), col: new Uint8Array(W2 * H2 * 4), st: new Uint8Array(PN * 4), plates: [], cells: null, sprite: null, cx: 0, cy: 0, rad: 1, ang: 0, kind: 0 })
+function boxBlur(a, b, r) {
+  const k = 1 / (2 * r + 1)
+  for (let y = 0; y < H; y++) { let s = 0; const o = y * W; for (let x = -r; x <= r; x++) s += a[o + clamp(x, 0, W - 1)]; for (let x = 0; x < W; x++) { b[o + x] = s * k; s += a[o + Math.min(W - 1, x + r + 1)] - a[o + Math.max(0, x - r)] } }
+  for (let x = 0; x < W; x++) { let s = 0; for (let y = -r; y <= r; y++) s += b[clamp(y, 0, H - 1) * W + x]; for (let y = 0; y < H; y++) { a[y * W + x] = s * k; s += b[Math.min(H - 1, y + r + 1) * W + x] - b[Math.max(0, y - r) * W + x] } }
+}
+function cut(poly, mx, my, nx, ny) {
+  const out = [], n = poly.length
+  for (let i = 0; i < n; i++) { const a = poly[i], b = poly[(i + 1) % n], da = (a[0] - mx) * nx + (a[1] - my) * ny, db = (b[0] - mx) * nx + (b[1] - my) * ny; if (da <= 0) out.push(a); if ((da <= 0) !== (db <= 0)) { const t = da / (da - db); out.push([lerp(a[0], b[0], t), lerp(a[1], b[1], t)]) } }
+  return out
+}
+function* make(s, n) {
+  const kind = (s.kind = n % RELICS.length), R = RELICS[kind], ang = (s.ang = kind === 3 || kind === 4 ? rand(-0.3, 0.3) : rand(-0.5, 0.5)), rad = (s.rad = 105 * R.r), off = 31 + n * 17.3
+  const cx = (s.cx = W / 2 + rand(-14, 14)), cy = (s.cy = H * 0.49 + rand(-4, 4)), ca = Math.cos(ang), sa = Math.sin(ang), { geo, col, dust, hard, obj, id } = s, c = R.col.map(K.rgb)
+  const tone = (t) => (t < 0.5 ? K.mixc(c[0], c[1], t * 2) : K.mixc(c[1], c[2], t * 2 - 1)), ramp = [...Array(65)].map((_, i) => tone(i / 64))
+  // the relic
+  for (let y = 0; y < H2; y++) {
+    for (let x = 0, j = y * W2 * 4; x < W2; x++, j += 4) { const dx = ((x + 0.5) / HR - cx) / rad, dy = ((y + 0.5) / HR - cy) / rad, X = dx * ca + dy * sa, Y = dy * ca - dx * sa, q = Math.abs(X) < 1.08 && Math.abs(Y) < 1.08 ? R.f(X, Y) : null, m = ramp[(clamp(q ? q[1] : 0.5) * 64) | 0]; geo[j] = q ? q[0] * 0.62 * R.r : 0; col[j] = m[0]; col[j + 1] = m[1]; col[j + 2] = m[2]; col[j + 3] = q ? 255 : 0 }
+    yield
+  }
+  const near = (j) => col[j + 3] !== 0, edge = []
+  for (let y = 1; y < H2 - 1; y++) for (let x = 1; x < W2 - 1; x++) { const j = (y * W2 + x) * 4, v = near(j); if (v !== near(j - 4) || v !== near(j + 4) || v !== near(j - W2 * 4) || v !== near(j + W2 * 4)) edge.push(j) } yield
+  const fine = []; for (let k = 0; k < edge.length; k++) { const i = edge[k] / 4, x = i % W2, y = (i / W2) | 0; let n = 0, h = 0; for (let q = 0; q < 16; q++) { const dx = ((x + ((q & 3) + 0.5) / 4) / HR - cx) / rad, dy = ((y + ((q >> 2) + 0.5) / 4) / HR - cy) / rad, r = R.f(dx * ca + dy * sa, dy * ca - dx * sa); if (r) { n++; h += r[0] } } fine.push(n * 15.9, h / 16 * 0.62 * R.r); if (k % 200 === 0) yield }
+  for (let k = 0; k < edge.length; k++) { col[edge[k] + 3] = fine[k * 2]; geo[edge[k]] = fine[k * 2 + 1] } yield
+  const top = new Float32Array(N), tmp = new Float32Array(N), cells = []
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = y * W + x, j = (y * HR * W2 + x * HR) * 4; obj[i] = geo[j]; if (col[j + 3] > 127) { cells.push(i); top[i] = 1 } }
+  s.cells = Int32Array.from(cells); yield
+  for (let k = 0; k < 3; k++) { boxBlur(top, tmp, 8); yield }
+  const over = tmp.slice(); over.set(top)
+  for (let y = 0; y < H; y++) { for (let x = 0; x < W; x++) { const i = y * W + x; top[i] = 0.15 + top[i] * 0.33 + K.noise(x * 0.03 + off, y * 0.035) * 0.035 } if (y % 4 === 0) yield }
+  // crust: a jittered cell pattern says which plate a point belongs to
+  const gw = Math.ceil(W / GS) + 2, gh = Math.ceil(H / GS) + 2, sx = [], sy = [], px = cx + (R.peek[0] * ca - R.peek[1] * sa) * rad, py = cy + (R.peek[0] * sa + R.peek[1] * ca) * rad
+  for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) { sx.push((i - 1 + rand(0.12, 0.88)) * GS); sy.push((j - 1 + rand(0.12, 0.88)) * GS) }
+  s.plates = []; s.st.fill(0)
+  for (let j = 0; j < gh; j++) for (let i = 0; i < gw; i++) {
+    const k = j * gw + i, x = sx[k], y = sy[k]; let poly = [[-60, -60], [60, -60], [60, 60], [-60, 60]]
+    for (let v = -2; v < 3; v++) for (let u = -2; u < 3; u++) if ((u || v) && i + u >= 0 && j + v >= 0 && i + u < gw && j + v < gh) { const o = (j + v) * gw + i + u, nx = sx[o] - x, ny = sy[o] - y; poly = cut(poly, nx / 2, ny / 2, nx, ny) }
+    const on = Math.hypot(x - px, y - py) > 23 && K.noise(x * 0.023 + off, y * 0.023 + 9) < (over[clamp(y | 0, 0, H - 1) * W + clamp(x | 0, 0, W - 1)] > 0.25 ? 0.3 : 0.24), v = Math.random()
+    s.plates.push({ x, y, poly, on, cr: 0, lv: rand(-0.013, 0.013), tx: rand(-1, 1) * 0.0012, ty: rand(-1, 1) * 0.0012, v }); s.st[k * 4] = on ? 255 : 0; s.st[k * 4 + 3] = v * 255
+  }
+  yield
+  const D2 = new Float32Array(9), O2 = new Int32Array(9)
+  for (let y = 0; y < H2; y++) {
+    const Y = (y + 0.5) / HR, ly = clamp(Y - 0.5, 0, H - 1.001), yi = ly | 0, fy = ly - yi
+    for (let x = 0, j = y * W2 * 4; x < W2; x++, j += 4) {
+      const X = (x + 0.5) / HR, wx = X + Math.sin(Y * 0.33 + 2.1 * Math.sin(X * 0.11)) * 1.2, wy = Y + Math.sin(X * 0.29 + 1.9 * Math.sin(Y * 0.13) + 2) * 1.2, gi = clamp(Math.floor(wx / GS) + 1, 1, gw - 2), gj = clamp(Math.floor(wy / GS) + 1, 1, gh - 2)
+      let bd = 1e9, bk = 0, m = 0; for (let v = -1; v < 2; v++) for (let u = -1; u < 2; u++, m++) { const o = (gj + v) * gw + gi + u, d = (sx[o] - wx) ** 2 + (sy[o] - wy) ** 2; D2[m] = d; O2[m] = o; if (d < bd) { bd = d; bk = o } }
+      let e = 9; for (m = 0; m < 9; m++) if (O2[m] !== bk) { const o = O2[m], q = (D2[m] - bd) / (2 * Math.sqrt((sx[o] - sx[bk]) ** 2 + (sy[o] - sy[bk]) ** 2)); if (q < e) e = q }
+      const lx = clamp(X - 0.5, 0, W - 1.001), xi = lx | 0, fx = lx - xi, i = yi * W + xi, P = s.plates[bk]
+      geo[j + 1] = Math.max(0.05, lerp(lerp(top[i], top[i + 1], fx), lerp(top[i + W], top[i + W + 1], fx), fy) + P.lv + (X - P.x) * P.tx + (Y - P.y) * P.ty - geo[j]); geo[j + 2] = e; geo[j + 3] = bk
+    }
+    yield
+  }
+  // dust: one soft blanket with low dunes, blown away in a single spot so the first look already asks a question
+  for (let y = 0; y < H; y++) { for (let x = 0; x < W; x++) { const i = y * W + x, j = (y * HR * W2 + x * HR) * 4; id[i] = geo[j + 3]; hard[i] = s.plates[id[i]].on ? geo[j + 1] : 0; const d = Math.hypot(x - px, (y - py) * 1.1) + K.noise(x * 0.06 + off, y * 0.06) * 14; dust[i] = Math.max(0.06, top[i] + 0.118 + K.fbm(x * 0.014 + off, y * 0.018, 2) * 0.09 - hard[i] - obj[i]) * K.smooth(33, 58, d) } if (y % 4 === 0) yield }
+  // the small picture for the shelf
+  const z = 176, im = new ImageData(z, z), L = [-0.52, -0.52, 0.68]
+  for (let y = 0; y < z; y++) { for (let x = 0; x < z; x++) { const X = ((x + 0.5) / z * 2 - 1) * 1.06, Y = ((y + 0.5) / z * 2 - 1) * 1.06, q = R.f(X, Y); if (!q) continue; const e = 0.014, qx = R.f(X + e, Y), qy = R.f(X, Y + e), nx = qx ? -(qx[0] - q[0]) / e * 0.55 : 0.7, ny = qy ? -(qy[0] - q[0]) / e * 0.55 : 0.7, l = Math.hypot(nx, ny, 1), li = clamp((nx * L[0] + ny * L[1] + L[2]) / l), m = ramp[(clamp(q[1]) * 64) | 0], sp = Math.pow(li, 16) * R.shine * 90, j = (y * z + x) * 4; for (let k = 0; k < 3; k++) im.data[j + k] = m[k] * (0.4 + li * 0.85) + sp; im.data[j + 3] = 255 } if (y % 4 === 0) yield }
+  s.sprite = K.canvas(z, z, (k) => k.putImageData(im, 0, 0))
+}
+const toil = (ms) => { if (!work) return; const end = performance.now() + ms; do { if (work.next().done) { work = null; return } } while (performance.now() < end) }
+const count = () => { const { cells, dust, hard } = cur; let n = 0; for (let k = 0; k < cells.length; k++) { const i = cells[k]; if (dust[i] + hard[i] < 0.03) n++ } seen = n / cells.length }
+function pack(a, b) { const { dust, hard, obj } = cur; for (let i = a * W, j = i * 4; i < b * W; i++, j += 4) { T[j] = dust[i]; T[j + 1] = dust[i] + hard[i] + obj[i] } }
+const dirt = (a, b) => { a = Math.max(0, a | 0); b = Math.min(H, Math.ceil(b)); if (y1d <= y0d) { y0d = a; y1d = b } else { if (a < y0d) y0d = a; if (b > y1d) y1d = b } }
+function init(g) {
+  const a = g.w / g.h; W = a >= 1 ? Math.round(clamp(300 * a, 320, 760)) : 320; H = a >= 1 ? 300 : Math.round(clamp(320 / a, 320, 640)); N = W * H; W2 = W * HR; H2 = H * HR; T = new Float32Array(N * 4)
+  cur = blank(); nxt = blank(); for (const _ of make(cur, 0)); work = make(nxt, 1); pack(0, H); count(); best = seen
+  sh = K.shader(g.glc, FRAG); tD = sh.texture('D', W, H, 'rgba16f', T); tG = sh.texture('G', W2, H2, 'rgba16f', cur.geo); tB = sh.texture('B', W2, H2, 'rgba8', cur.col); tP = sh.texture('P', PN, 1, 'rgba8', cur.st, false)
+  swish = A.loop({ type: 'highpass', q: 0.4, f: 2400 }); resize(g)
+}
+function resize(g) { S = Math.min(Math.max(g.w / W, g.h / H), g.w / 320, g.h / 250); ox = (g.w - W * S) / 2; oy = (g.h - H * S) / 2 }
+
+// ── the brush: bristles take dust along and let some of it fly ───────────
+function sweep(x, y, vx, vy, g) {
+  const R = BR * g.feel.size, sp = Math.hypot(vx, vy); if (sp < 0.02) return 0
+  const { dust } = cur, nx = vx / sp, ny = vy / sp, y0 = Math.max(2, y - R | 0), y1 = Math.min(H - 3, y + R | 0), x0 = Math.max(2, x - R | 0), x1 = Math.min(W - 3, x + R | 0), pull = sp * 0.27 * g.feel.soft; let mv = 0
+  const ys = ny > 0 ? [y1, y0 - 1, -1] : [y0, y1 + 1, 1], xs = nx > 0 ? [x1, x0 - 1, -1] : [x0, x1 + 1, 1]
+  for (let j = ys[0]; j !== ys[1]; j += ys[2]) for (let i = xs[0]; i !== xs[1]; i += xs[2]) {
+    const k = j * W + i; if (dust[k] <= 0) continue
+    const dx = i - x, dy = j - y, al = dx * nx + dy * ny, ac = dy * nx - dx * ny, q = (al / (R * 0.66)) ** 2 + (ac / R) ** 2; if (q > 1) continue
+    const t = dust[k] * (1 - Math.exp(-pull * Math.min(1, (1 - q) * 2))); dust[k] -= t; if (dust[k] < 0.004) dust[k] = 0; if (t < 0.0004) continue; mv += t
+    // most of it lands a little further on, spread over two cells so no hard ridges form
+    const s = 3 + Math.min(9, sp * 2) * rand(0.5, 1.3), X = i + nx * s, Y = j + ny * s, xi = X | 0, yi = Y | 0; if (xi > 1 && yi > 1 && xi < W - 3 && yi < H - 3) { const d = yi * W + xi, keep = t * 0.35; dust[d] += keep; dust[d + (Math.random() < 0.5 ? 1 : W)] += keep }
+    if (Math.random() < t * 0.6 && grains.length < 700) { const v = 120 * sp; grains.push({ x: i, y: j, z: 0, vx: nx * v * rand(0.15, 0.7) + rand(-12, 12), vy: ny * v * rand(0.15, 0.7) + rand(-12, 12), vz: rand(14, 60), r: rand(0.32, 0.85), t: 0, c: Math.random() < 0.5 ? 0 : 1 }) }
+  }
+  dirt(y0 - 14, y1 + 15); return mv
+}
+function relax(x0, y0, x1, y1) {                 // steep dust slides, lumps melt, the last thin film goes by itself
+  const { dust, hard, obj } = cur; x0 = Math.max(2, x0 | 0); y0 = Math.max(2, y0 | 0); x1 = Math.min(W - 3, x1 | 0); y1 = Math.min(H - 3, y1 | 0)
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const i = y * W + x, v = dust[i]; if (v <= 0) continue; if (v < 0.018) { dust[i] = v < 0.002 ? 0 : v * 0.985; continue }
+    const a = v + hard[i] + obj[i]; for (let k = 0; k < 4; k++) { const j = k === 0 ? i + 1 : k === 1 ? i - 1 : k === 2 ? i + W : i - W, d = a - dust[j] - hard[j] - obj[j]; if (d > 0.018) { const m = Math.min(dust[i], (d - 0.018) * 0.2); dust[i] -= m; dust[j] += m } }
+  }
+}
+
+// ── the chisel: the plate under the tip comes off whole, its neighbours crack ────────────
+const plateAt = (x, y) => { const X = x | 0, Y = y | 0; if (X < 0 || Y < 0 || X >= W || Y >= H) return -1; const k = cur.id[Y * W + X]; return cur.plates[k].on ? k : -1 }
+function aim(x, y) { let k = plateAt(x, y); for (let r = 4; k < 0 && r < 11; r += 3) for (let a = 0; k < 0 && a < 8; a++) k = plateAt(x + Math.cos(a * 0.785) * r, y + Math.sin(a * 0.785) * r); return k }
+function pop(i, x, y, g, first) {
+  const P = cur.plates[i], { dust, hard, id } = cur; if (!P.on) return; P.on = false; cur.st[i * 4] = 0; cur.st[i * 4 + 1] = 0; plateDirty = true
+  let ax = 1e9, ay = 1e9, bx = -1e9, by = -1e9; for (const q of P.poly) { ax = Math.min(ax, q[0]); ay = Math.min(ay, q[1]); bx = Math.max(bx, q[0]); by = Math.max(by, q[1]) } ax = Math.max(1, P.x + ax - 4 | 0); bx = Math.min(W - 2, P.x + bx + 4 | 0); ay = Math.max(1, P.y + ay - 4 | 0); by = Math.min(H - 2, P.y + by + 4 | 0)
+  for (let Y = ay; Y <= by; Y++) for (let X = ax; X <= bx; X++) { const k = Y * W + X; if (id[k] !== i) continue; hard[k] = 0; const d = dust[k]; if (d > 0.03) { dust[k] = Math.min(d * 0.5, 0.06); if (Math.random() < 0.05 && grains.length < 700) { const a = rand(TAU), s = rand(15, 80); grains.push({ x: X, y: Y, z: 2, vx: Math.cos(a) * s, vy: Math.sin(a) * s, vz: rand(30, 95), r: rand(0.5, 1.3), t: 0, c: 0 }) } } else dust[k] = Math.random() * 0.012 } dirt(ay - 1, by + 2)
+  // it flies away from the find, so it never lands on what it just uncovered
+  const oa = Math.atan2(P.y - cur.cy, P.x - cur.cx), ha = Math.atan2(P.y - y, P.x - x), a = oa + clamp(K.angle(oa, ha), -0.7, 0.7) * 0.6 + rand(-0.3, 0.3), s = rand(70, 125) * (first ? 1 : 0.8)
+  if (chips.length < 40) chips.push({ x: P.x, y: P.y, z: 1, vx: Math.cos(a) * s, vy: Math.sin(a) * s, vz: rand(115, 165) * (first ? 1 : 0.8), poly: P.poly, a: 0, va: rand(-4, 4), f: 0, vf: rand(5, 10) * (Math.random() < 0.5 ? 1 : -1), t: 0, v: P.v })
+  for (let k = 0; k < (first ? 7 : 4); k++) puffs.push({ x: P.x + rand(-11, 11), y: P.y + rand(-11, 11), vx: Math.cos(a) * rand(6, 34), vy: Math.sin(a) * rand(6, 34), r: rand(7, 14), t: 0 })
+  for (let k = 0; k < 12 && grains.length < 700; k++) { const b = rand(TAU), v = rand(15, 95); grains.push({ x: P.x, y: P.y, z: 1, vx: Math.cos(b) * v, vy: Math.sin(b) * v, vz: rand(30, 100), r: rand(0.5, 1.8), t: 0, c: 2 }) }
+}
+function tap(x, y, g) {
+  const i = aim(x, y), pan = clamp(x / W * 1.4 - 0.7, -1, 1), pw = g.feel.power
+  if (i >= 0) {
+    pop(i, x, y, g, true); told = true; let late = 0
+    cur.plates.forEach((P, k) => { if (!P.on) return; const d = Math.hypot(P.x - x, P.y - y) / pw; if (d > 46) return; P.cr += clamp(1.2 - d / 38); cur.st[k * 4 + 1] = clamp(P.cr) * 255; if (P.cr >= 1) pops.push({ i: k, t: 0.05 + 0.055 * late++, x, y, n: late }) })
+    g.freeze(24); g.shake(0.15); A.hit({ f: 2500, f2: 900, q: 0.9, g: 0.2, d: 0.035, pan }); A.hit({ f: 620, f2: 170, q: 0.8, g: 0.36, d: 0.1, pan, type: 'lowpass' }); A.tone({ f: 165, f2: 78, g: 0.16, d: 0.1, pan, send: 0.08 }); for (let k = 0; k < 3; k++) A.hit({ f: rand(1300, 2900), q: 3, g: 0.045, d: 0.028, when: 0.06 + k * rand(0.03, 0.06), pan }); return
+  }
+  const X = clamp(x | 0, 9, W - 10), Y = clamp(y | 0, 9, H - 10), k = Y * W + X, { dust, obj } = cur
+  if (obj[k] > 0 && dust[k] < 0.05) { const m = [523, 440, 587, 659, 494, 784][cur.kind] * rand(0.985, 1.015); A.tone({ f: m, g: 0.07, d: 0.4, send: 0.5, pan }); A.tone({ f: m * 2.76, g: 0.018, d: 0.18, pan }); for (let j = 0; j < 5; j++) motes.push({ x, y, a: rand(TAU), t: 0 }) } else A.hit({ f: 700, f2: 200, q: 0.8, g: 0.15, d: 0.06, type: 'lowpass', pan })
+  if (dust[k] > 0.02) { puffs.push({ x, y, vx: 0, vy: 0, r: 10, t: 0 }); for (let j = -9; j < 10; j++) for (let i = -9; i < 10; i++) { const q = Math.hypot(i, j); if (q < 9.5) dust[k + j * W + i] *= 0.35 + q * 0.065 } dirt(Y - 10, Y + 11) }
+}
+
+const RISE = 0.95, HOLD = 3.1, LAND = 3.75
+const plank = (g) => ({ x: 34, y: g.h - (g.foot ? g.foot + 26 : g.w < 1100 ? 76 : 26), room: Math.max(2, Math.floor((g.w / 2 - 230) / 92)) })
+function update(dt, g) {
+  const p = g.p, X = (p.x - ox) / S, Y = (p.y - oy) / S, R = RELICS[cur.kind]
+  st += dt; br.px = br.x; br.py = br.y; br.x = damp(br.x, X, 90, dt); br.y = damp(br.y, Y, 90, dt); const vx = br.x - br.px, vy = br.y - br.py, sp = Math.hypot(vx, vy)
+  br.bend = damp(br.bend, clamp(vx * 14, -34, 34), 16, dt); br.bendy = damp(br.bendy, clamp(vy * 14, -26, 26), 16, dt); br.down = damp(br.down, p.l && !p.r ? 1 : 0, 26, dt)
+  if (p.r || p.rp) chisel = true; else if (p.l) chisel = false        // the tool used last stays in the hand
+  let mv = 0
+  if (state === 'dig') {
+    if (p.l && !p.r) { const n = Math.max(1, Math.ceil(sp / 4)); for (let k = 0; k < n; k++) mv += sweep(lerp(br.px, br.x, (k + 1) / n), lerp(br.py, br.y, (k + 1) / n), vx / n, vy / n, g); const q = BR * g.feel.size + 16; if (sp > 0.02) { rx = br.x; ry = br.y; rest = 0.5; relax(rx - q, ry - q, rx + q, ry + q); dirt(ry - q, ry + q) } }
+    if (rest > 0 && (!p.l || sp <= 0.02)) { rest -= dt; const q = BR * g.feel.size + 20; relax(rx - q, ry - q, rx + q, ry + q); dirt(ry - q, ry + q) }
+    ch.cd -= dt; if ((p.r || p.rp) && ch.cd <= 0) { ch.cd = 0.2; ch.t = 0.0001; ch.x = X; ch.y = Y; ch.done = false }
+    const h = p.r || !p.l ? aim(X, Y) : -1; if (h !== hover) { if (hover >= 0) cur.st[hover * 4 + 2] = 0; if (h >= 0) cur.st[h * 4 + 2] = 255; hover = h; plateDirty = true }
+    for (let i = pops.length - 1; i >= 0; i--) { const q = pops[i]; if ((q.t -= dt) > 0) continue; pops.splice(i, 1); pop(q.i, q.x, q.y, g, false); A.hit({ f: 900 + q.n * 130, f2: 300, q: 0.9, g: 0.16, d: 0.07, type: 'lowpass', pan: clamp(q.x / W * 1.4 - 0.7, -1, 1) }) }
+    // someone who only brushes finds out about the chisel at the moment it matters
+    if (p.l && sp > 0.15 && mv < sp * 1.2 && plateAt(br.x, br.y) >= 0) { if ((dry += dt) > 0.8 && !told) { told = true; g.say(`Too hard for the brush. Chip it with ${g.right()}.`) } }
+    if (g.frame % 12 === 0) { count(); if (seen > best + 0.004) { const a = Math.floor(best / GOAL * 10), b = Math.floor(seen / GOAL * 10); if (b > a && b < 10) A.pluck(b, { base: 294, g: 0.08, d: 0.5 }); best = seen; stall = 0 } }
+    stall += dt
+    if (stall > 2.6 && seen > 0.45 && glints.length < 3 && A.limit('glint', 620)) for (let k = 0; k < 40; k++) { const i = cur.cells[randi(0, cur.cells.length - 1)]; if (cur.dust[i] + cur.hard[i] >= 0.03) { glints.push({ x: i % W, y: (i / W) | 0, t: 0 }); break } }
+    if (seen > GOAL) { state = 'reveal'; st = 0; pops.length = 0; if (hover >= 0) cur.st[hover * 4 + 2] = 0; hover = -1; plateDirty = true; g.freeze(90); g.shake(0.22); A.tone({ f: 98, f2: 131, g: 0.22, d: 0.9, send: 0.4 }); for (let k = 0; k < 5; k++) A.pluck([0, 2, 4, 7, 9][k], { base: 330, when: 0.12 + k * 0.1, g: 0.13, send: 0.7, d: 1.4 }) }
+  }
+  if (ch.t > 0) { ch.t += dt; if (ch.t > 0.05 && !ch.done) { ch.done = true; if (state === 'dig') tap(ch.x, ch.y, g) } if (ch.t > 0.185) ch.t = 0 }
+  swish.set(clamp(sp * 0.05, 0, 0.075) * br.down + clamp(mv * 0.02, 0, 0.06), 1700 + sp * 520); if (mv > 0.25 && A.limit('gr', 42)) A.hit({ f: rand(2400, 4600), q: 1.2, g: clamp(mv * 0.016, 0.008, 0.045), d: 0.035 })
+
+  if (state === 'reveal') {
+    const { dust, plates } = cur, w = st * 360
+    if (st < 0.95) {                              // a ring runs outwards: the last plates jump, the dust is blown off
+      plates.forEach((P, i) => { if (P.on && Math.hypot(P.x - cur.cx, P.y - cur.cy) < Math.min(w, cur.rad + 16)) { pop(i, cur.cx, cur.cy, g, false); if (A.limit('tick', 30)) A.hit({ f: rand(800, 1700), f2: 300, q: 0.9, g: 0.1, d: 0.05, type: 'lowpass' }) } })
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = y * W + x; if (dust[i] <= 0) continue; const D = Math.hypot(x - cur.cx, y - cur.cy); if (D > w) continue; if (D > w - 10 && dust[i] > 0.02 && Math.random() < 0.016 && grains.length < 700) { const a = Math.atan2(y - cur.cy, x - cur.cx), v = rand(70, 210); grains.push({ x, y, z: 1, vx: Math.cos(a) * v, vy: Math.sin(a) * v, vz: rand(25, 90), r: rand(0.6, 1.6), t: 0, c: 0 }) } dust[i] = dust[i] * 0.9 - 0.0006; if (dust[i] < 0.004) dust[i] = 0 } dirt(0, H)
+    }
+    if (st > RISE && !fly.z) { A.hit({ f: 500, f2: 1700, q: 0.7, g: 0.1, d: 0.45 }); const { cells, obj, dust: d } = cur; for (let k = 0; k < cells.length; k++) obj[cells[k]] *= -0.45; dirt(0, H); fly.z = S; for (let k = 0; k < 14; k++) glints.push({ x: cur.cx, y: cur.cy, t: -0.2 - k * 0.12, a: rand(TAU), d: rand(0.55, 1.25) }) }
+    if ((p.lp || p.rp) && st > 1.7 && st < HOLD) st = HOLD            // seen it: a click sends it to the shelf
+    if (fly.z) {
+      const k = plank(g), t = clamp((st - RISE) / 0.75), go = K.smooth(HOLD, LAND, st), big = Math.min(S * 1.14, g.w * 0.64 / (2 * cur.rad), g.h * 0.72 / 210), e = K.easeOutBack(t, 1.4), sway = Math.sin((st - RISE) * 2.1) * 0.05 * (1 - go), slot = Math.min(shelf.length, k.room - 1)
+      fly.up = clamp(e, 0, 1.2) * (1 - go * 0.9); fly.z = lerp(lerp(S, big, e), 82 / (2 * 1.06 * cur.rad), go); fly.a = -cur.ang * K.smooth(0, 1, t) + sway
+      fly.x = lerp(lerp(cur.cx * S + ox, g.w / 2, K.easeOut(t)), k.x + slot * 92 + 46, go); fly.y = lerp(lerp(cur.cy * S + oy, g.h * 0.44, K.easeOut(t)) + Math.sin(st * 1.7) * 4 * (1 - go), k.y - 57, go) - Math.sin(go * Math.PI) * g.h * 0.07
+    }
+    if (st > LAND) { const s = { c: cur.sprite, s: new K.Spring(1, 260, 11), x: Math.min(shelf.length, plank(g).room - 1) }; s.s.kick(-5); shelf.push(s); fly.z = 0; A.thud(0.3, 140); A.pluck(shelf.length % 7 + 2, { base: 294, g: 0.13 }); state = 'rest'; st = 0 }
+  }
+  // the old slab slides out, the next one (already made) is handed to the graphics card out of sight, then slides in
+  if (state === 'rest' && st > 0.45) { state = 'out'; st = 0; A.hit({ f: 260, f2: 420, q: 0.6, g: 0.16, d: 0.5, type: 'lowpass' }) }
+  if (state === 'out' && st > 0.5) { state = 'load'; load = 0; while (work) toil(50); round++; [cur, nxt] = [nxt, cur]; hover = -1; chips.length = grains.length = puffs.length = glints.length = 0 }
+  if (state === 'in' && st > 0.7) { state = 'dig'; st = 0; stall = 0; count(); best = seen; work = make(nxt, round + 1); g.shake(0.28); A.thud(0.42, 66) }
+  const k = plank(g), shift = Math.max(0, shelf.length + (state === 'reveal' && st > HOLD ? 1 : 0) - k.room); shelf.forEach((s, i) => { s.s.step(dt); s.x = damp(s.x, i - shift, 9, dt) })
+
+  for (let i = grains.length - 1; i >= 0; i--) { const q = grains[i]; q.t += dt; q.vz -= 260 * dt; q.x += q.vx * dt; q.y += q.vy * dt; q.z += q.vz * dt; if (q.z < 0) grains.splice(i, 1) }
+  for (let i = chips.length - 1; i >= 0; i--) {
+    const q = chips[i]; q.t += state === 'reveal' && st > 0.5 ? dt * 3 : dt; q.vz -= 380 * dt; q.x += q.vx * dt; q.y += q.vy * dt; q.z += q.vz * dt; q.a += q.va * dt; q.f += q.vf * dt
+    if (q.z < 0) { q.z = 0; if (q.vz < -45) { if (A.limit('chip', 40)) A.hit({ f: rand(700, 1500), f2: 260, q: 1, g: 0.09, d: 0.05, type: 'lowpass' }); if (puffs.length < 60) puffs.push({ x: q.x, y: q.y, vx: 0, vy: 0, r: 11, t: 0.2 }) } q.vz *= -0.3; q.vx *= 0.5; q.vy *= 0.5; q.va *= 0.4; q.vf *= 0.45; if (Math.abs(q.vf) < 2) { q.vf = 0; q.f = damp(q.f, Math.round(q.f / Math.PI) * Math.PI, 20, dt) } }
+    if (p.l && q.z < 2 && Math.hypot(q.x - br.x, q.y - br.y) < BR + 5) { q.vx += vx * 16; q.vy += vy * 16; q.va += rand(-1.5, 1.5) } if (q.t > 2.3) chips.splice(i, 1)
+  }
+  for (let i = puffs.length - 1; i >= 0; i--) { const q = puffs[i]; q.t += dt * 1.5; q.x += q.vx * dt; q.y += q.vy * dt; if (q.t > 1) puffs.splice(i, 1) }
+  for (let i = motes.length - 1; i >= 0; i--) if ((motes[i].t += dt * 3) > 1) motes.splice(i, 1)
+  for (let i = glints.length - 1; i >= 0; i--) if ((glints[i].t += dt * 1.3) > 1) glints.splice(i, 1)
+}
+
+// ── drawing ──────────────────────────────────────────────────────────────
+const dot = ['#ead9ba', '#b9996e', '#7b4a38'].map((c) => K.canvas(16, 16, (k) => { k.fillStyle = c; k.beginPath(); k.arc(8, 8, 7, 0, TAU); k.fill() }))
+function render(ctx, g) {
+  if (state === 'load') { const n = 10, a = H2 * load / n | 0, b = H2 * (load + 1) / n | 0; tG(a, b, cur.geo); tB(a, b, cur.col); if (++load === n) { pack(0, H); tD(); tP(0, 1, cur.st); y0d = y1d = 0; plateDirty = false; state = 'in'; st = 0 } }
+  else { if (y1d > y0d) { pack(y0d, y1d); tD(y0d, y1d); y0d = y1d = 0 } if (plateDirty) { plateDirty = false; tP(0, 1, cur.st) } toil(1.4) }
+  const rev = state === 'reveal' ? st : -1, back = state === 'rest' ? 1 : 0, sl = state === 'out' ? -K.smooth(0, 0.5, st) * 1.02 : state === 'load' ? 1.02 : state === 'in' ? 1.02 * (1 - K.easeOut(clamp(st / 0.7))) : 0, a = -2.35 + (g.p.x / g.w - 0.5) * 0.5
+  const dim = rev < 0 ? 0 : K.smooth(0.1, 0.8, rev) * (1 - K.smooth(HOLD, LAND, rev)), empty = fly.z > 0 || back || state === 'out' || state === 'load' ? 1 : 0
+  sh.draw({ res: [W * S, H * S], off: [ox, oy], size: [g.w, g.h], grid: [W, H], head: K.auto ? 0 : 0.5, t: g.t, sun: [Math.cos(a) * 0.85, Math.sin(a) * 0.85], shk: [g.sx / (W * S), g.sy / (H * S)], slide: -sl * (g.w / (W * S)), rc: [cur.cx, cur.cy], tilt: [Math.sin(g.t * 1.9) * 0.2, Math.cos(g.t * 1.5) * 0.16], lift: [fly.x, fly.y, fly.z, fly.a], up: fly.z ? fly.up : 0, gone: empty && state !== 'load' ? 1 : 0, dim, band: rev > 0 ? 0.1 + clamp((rev - 0.55) / 0.55) * 1.4 - (rev > 1.6 ? 1.4 - clamp((rev - 1.7) / 0.8) * 1.6 : 0) : -1, shine: RELICS[cur.kind].shine })
+  ctx.clearRect(0, 0, g.w, g.h)
+  ctx.save(); ctx.translate(ox - g.sx, oy - g.sy); ctx.scale(S, S)
+  for (const q of puffs) K.stamp(ctx, '#ecd9b8', q.x, q.y, q.r * (1.1 + q.t * 1.5), 0.42 * (1 - q.t), false)
+  for (const q of chips) drawChip(ctx, q)
+  for (const q of grains) ctx.drawImage(dot[q.c], q.x - q.r, q.y - q.z * 0.4 - q.r, q.r * 2, q.r * 2)
+  ctx.lineWidth = 1; ctx.lineCap = 'round'; for (const q of motes) { const r = 4 + q.t * 15; ctx.strokeStyle = `rgba(255,244,205,${1 - q.t})`; ctx.beginPath(); ctx.moveTo(q.x + Math.cos(q.a) * r, q.y + Math.sin(q.a) * r); ctx.lineTo(q.x + Math.cos(q.a) * (r + 4), q.y + Math.sin(q.a) * (r + 4)); ctx.stroke() }
+  if (dim > 0) { ctx.globalCompositeOperation = 'source-atop'; ctx.fillStyle = `rgba(22,14,18,${dim * 0.68})`; ctx.fillRect(-W, -H, W * 3, H * 3); ctx.globalCompositeOperation = 'source-over' }
+  if (!fly.z) for (const q of glints) if (q.t > 0 && q.d === undefined) star(ctx, q.x, q.y, 9, Math.sin(q.t * Math.PI))
+  ctx.restore()
+  if (fly.z) { for (const q of glints) if (q.t > 0 && q.d) star(ctx, fly.x + Math.cos(q.a) * q.d * cur.rad * fly.z * 0.8, fly.y + Math.sin(q.a) * q.d * 84 * fly.z, 26, Math.sin(q.t * Math.PI)); const o = K.smooth(RISE + 0.45, RISE + 0.8, st) * (1 - K.smooth(HOLD - 0.1, HOLD + 0.15, st)); if (o > 0) { ctx.globalAlpha = o; ctx.textAlign = 'center'; ctx.fillStyle = '#fff3d6'; ctx.font = `800 ${Math.round(clamp(g.h * 0.05, 18, 52))}px ${K.FONT}`; ctx.fillText(RELICS[cur.kind].name, g.w / 2, g.h * 0.875 + (1 - o) * 14); ctx.globalAlpha = 1 } }
+  // shelf of finds
+  if (shelf.length) { const b = plank(g), n = Math.min(b.room, shelf.length + (rev > HOLD ? 1 : 0)), w = n * 92 + 24; ctx.fillStyle = '#3b241de6'; ctx.beginPath(); ctx.roundRect(b.x - 12, b.y - 14, w, 16, 5); ctx.fill(); ctx.fillStyle = '#7a4e38'; ctx.beginPath(); ctx.roundRect(b.x - 12, b.y - 16, w, 7, 4); ctx.fill(); for (const s of shelf) if (s.x > -0.9) { const z = 82 * clamp(s.s.x, 0.6, 1.3); ctx.globalAlpha = clamp(1 + s.x * 1.2); ctx.drawImage(s.c, b.x + s.x * 92 + 46 - z / 2, b.y - 16 - z, z, z); ctx.globalAlpha = 1 } }
+  const px = g.p.x, py = g.p.y
+  if (state === 'dig') { const rx = g.w - 74, ry = g.h - g.foot - 74, f = clamp(seen / GOAL); ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.fillStyle = 'rgba(34,20,18,.55)'; ctx.beginPath(); ctx.arc(rx, ry, 37, 0, TAU); ctx.fill(); ctx.strokeStyle = 'rgba(255,240,214,.18)'; ctx.beginPath(); ctx.arc(rx, ry, 29, 0, TAU); ctx.stroke(); ctx.strokeStyle = '#ffd98a'; ctx.beginPath(); ctx.arc(rx, ry, 29, -Math.PI / 2, -Math.PI / 2 + TAU * f); ctx.stroke(); ctx.fillStyle = '#fbf3e4'; ctx.font = '700 17px ' + K.FONT; ctx.textAlign = 'center'; ctx.fillText(Math.floor(f * 100) + '%', rx, ry + 6) }
+  // the tool steps aside while the find has its moment
+  ctx.globalAlpha = rev < 0 ? 1 : 1 - K.smooth(0.2, 0.7, rev) * (1 - K.smooth(HOLD, LAND, rev)); if (ctx.globalAlpha > 0.01) chisel || ch.t > 0 ? drawChisel(ctx, px, py) : drawBrush(ctx, px, py, g); ctx.globalAlpha = 1
+}
+function star(ctx, x, y, r, a) { K.stamp(ctx, '#ffe7a8', x, y, r * 1.1, a * 0.6); ctx.save(); ctx.globalAlpha *= a; ctx.translate(x, y); ctx.fillStyle = '#fffbe8'; ctx.beginPath(); for (let k = 0; k < 8; k++) { const q = k * Math.PI / 4, l = k & 1 ? r * 0.12 : r * (0.5 + 0.5 * a); ctx.lineTo(Math.cos(q) * l, Math.sin(q) * l) } ctx.fill(); ctx.restore() }
+function drawChip(ctx, q) {
+  const fade = clamp((2.3 - q.t) * 3), c = Math.cos(q.f), z = (1 + q.z * 0.006) * (0.75 + 0.25 * fade), path = () => { ctx.beginPath(); for (const v of q.poly) ctx.lineTo(v[0] * 0.95, v[1] * 0.95); ctx.closePath() }
+  const put = (dx, dy, fill, s = 1) => { ctx.save(); ctx.translate(q.x + dx, q.y + dy); ctx.rotate(q.a); ctx.scale(z * s, z * s * (Math.abs(c) < 0.12 ? 0.12 : c)); path(); ctx.fillStyle = fill; ctx.fill(); ctx.restore() }
+  ctx.globalAlpha = 0.34 * fade; put(1.5 + q.z * 0.28, 2 + q.z * 0.34, '#1c0e10'); ctx.globalAlpha = fade
+  const up = q.z * 0.4, k = 0.82 + 0.36 * q.v, tone = (r, gg, b) => `rgb(${r * k | 0},${gg * k | 0},${b * k | 0})`; put(0.9, 2.2 - up, '#3a211b'); put(0, -up, c > 0 ? tone(128, 78, 58) : tone(92, 56, 44)); if (c > 0) put(-0.5, -0.7 - up, tone(150, 96, 72), 0.82); ctx.globalAlpha = 1
+}
+function drawBrush(ctx, x, y, g) {
+  const s = BR * g.feel.size * S / 31, lift = (1 - br.down) * 13; ctx.save(); ctx.translate(x, y); ctx.fillStyle = 'rgba(26,12,10,.3)'; ctx.beginPath(); ctx.ellipse(6 + lift * 0.8, 6 + lift, 30 * s, 15 * s, 0.5, 0, TAU); ctx.fill(); ctx.translate(0, -lift); ctx.scale(s, s); ctx.rotate(0.6); const bx = -br.bend * 0.8, by = -br.bendy * 0.8
+  for (let i = -13; i <= 13; i++) { const k = i / 13, l = 1 - k * k * 0.25; ctx.strokeStyle = (i & 1) ? '#e8c990' : '#b98a50'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(k * 19, -40); ctx.quadraticCurveTo(k * 24, -20, k * (27 + br.down * 6) + bx * l * 0.7, 4 * l + br.down * 5 - by * 0.3); ctx.stroke() }
+  ctx.fillStyle = '#b8bcc8'; ctx.beginPath(); ctx.roundRect(-22, -58, 44, 22, 4); ctx.fill(); ctx.fillStyle = '#8d92a2'; ctx.fillRect(-22, -48, 44, 3); ctx.fillStyle = '#a8432f'; ctx.beginPath(); ctx.moveTo(-19, -57); ctx.quadraticCurveTo(-13, -84, -8, -92); ctx.lineTo(-7, -168); ctx.quadraticCurveTo(0, -180, 7, -168); ctx.lineTo(8, -92); ctx.quadraticCurveTo(13, -84, 19, -57); ctx.fill(); ctx.fillStyle = '#d0644a'; ctx.beginPath(); ctx.moveTo(-14, -59); ctx.quadraticCurveTo(-9, -84, -5, -94); ctx.lineTo(-4, -166); ctx.lineTo(-1, -166); ctx.lineTo(-1, -60); ctx.fill(); ctx.restore()
+}
+function drawChisel(ctx, x, y) {
+  const t = ch.t, sw = t > 0 ? (t < 0.05 ? (t / 0.05) ** 2 : 1 - K.smooth(0.06, 0.185, t)) : 0, z = clamp(S / 3.04, 0.45, 1.7) * 1.55; ctx.save(); ctx.translate(x, y); ctx.scale(z, z); ctx.fillStyle = 'rgba(26,12,10,.28)'; ctx.beginPath(); ctx.ellipse(30, 26, 46, 8, 0.7, 0, TAU); ctx.fill(); ctx.rotate(0.62); ctx.translate(0, sw * 5 - 2)
+  ctx.fillStyle = '#aab0be'; ctx.beginPath(); ctx.moveTo(-9, -7); ctx.lineTo(0, 2); ctx.lineTo(9, -7); ctx.lineTo(6, -62); ctx.lineTo(-6, -62); ctx.fill(); ctx.fillStyle = '#eef1f6'; ctx.beginPath(); ctx.moveTo(-9, -7); ctx.lineTo(0, 2); ctx.lineTo(-1, -62); ctx.lineTo(-6, -62); ctx.fill(); ctx.fillStyle = '#a8432f'; ctx.beginPath(); ctx.roundRect(-9, -104, 18, 46, 6); ctx.fill(); ctx.fillStyle = '#d0644a'; ctx.beginPath(); ctx.roundRect(-7, -102, 6, 42, 3); ctx.fill(); ctx.fillStyle = '#e8b04a'; ctx.fillRect(-9, -66, 18, 6)
+  ctx.translate(118, -121); ctx.rotate((1 - sw) * 0.42); ctx.translate(-118, 0); ctx.fillStyle = '#5b3625'; ctx.beginPath(); ctx.roundRect(20, -7, 100, 14, 7); ctx.fill(); ctx.fillStyle = '#7a4c33'; ctx.beginPath(); ctx.roundRect(20, -7, 100, 5, 4); ctx.fill(); ctx.fillStyle = '#7a4c33'; ctx.beginPath(); ctx.roundRect(-34, -17, 60, 34, 8); ctx.fill(); ctx.fillStyle = '#a06a45'; ctx.beginPath(); ctx.roundRect(-34, -17, 60, 12, 7); ctx.fill(); ctx.fillStyle = '#5b3625'; ctx.fillRect(-26, -17, 5, 34); ctx.fillRect(13, -17, 5, 34); ctx.restore()
+}
+K.start({
+  id: '08-unearth', title: 'Unearth', line: 'Brush the dust away, chip the crust, and find out what lies here.', gl: true, maxDpr: 1.5,
+  keys: [['Hold left and sweep', 'brush'], ['Right mouse', 'chisel']],
+  feel: [{ key: 'size', label: 'Brush size', min: 0.5, max: 2.2, value: 1 }, { key: 'soft', label: 'How much it takes along', min: 0.3, max: 2, value: 1 }, { key: 'power', label: 'Chisel force', min: 0.5, max: 2, value: 1 }, { key: 'shake', label: 'Shake', min: 0, max: 3, value: 1 }],
+  init, resize, update, render,
+  async bot(b, g) {
+    const at = (x, y) => [(x * S + ox) / g.w, (y * S + oy) / g.h], s = cur, wide = s.rad + 26, dig = () => state === 'dig' && cur === s
+    const row = async (k, ms) => { const y = s.cy - 88 + k * 29, d = k % 2 ? 1 : -1; await b.to(...at(s.cx - d * wide * 0.9, y), 130); b.down(); await b.to(...at(s.cx + d * wide, y + 9), ms); b.up() }
+    const chip = async (n) => { for (let k = 0; k < n && dig(); k++) { let to = null, bd = 1e9; const X = (g.p.x - ox) / S, Y = (g.p.y - oy) / S; for (let t = 0; t < 90; t++) { const i = s.cells[randi(0, s.cells.length - 1)], x = i % W, y = (i / W) | 0; if (s.hard[i] > 0 && s.dust[i] < 0.05) { const q = Math.hypot(x - X, y - Y); if (q < bd) { bd = q; to = s.plates[s.id[i]] } } } if (!to) return; await b.to(...at(to.x, to.y), 110); b.down('r'); await b.wait(70); b.up('r'); await b.wait(90) } }
+    await b.wait(300); for (let k = 0; k < 4; k++) await row(k, 420); await chip(9); for (let k = 4; k < 7 && dig(); k++) await row(k, 420); await chip(30)
+    for (let q = 0; q < 6 && dig(); q++) { for (let k = 0; k < 7 && dig(); k++) await row(k, 330); await chip(12) }
+    while (cur === s) await b.wait(200); await b.wait(900)
+  },
+})
+</script></body></html>

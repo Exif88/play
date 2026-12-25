@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><meta name="referrer" content="no-referrer">
+<title>Votes for the ten small worlds</title>
+<style>
+  :root { --cream: #fdf3df; --soft: #f0cfa6; --warm: #ffc677; --dark: #2b1814; --rim: #7d4f3a; font-family: ui-rounded, "SF Pro Rounded", "Nunito", "Segoe UI Variable Text", system-ui, sans-serif; color: var(--cream); color-scheme: dark }
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100vh; background: linear-gradient(#70482f, #402621 900px); -webkit-font-smoothing: antialiased }
+  main { width: min(2080px, 94vw); margin: 0 auto; padding: clamp(24px, 4vh, 46px) 0 40px }
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 30px; margin-bottom: 26px }
+  h1 { font-size: clamp(28px, 2.5vw, 44px); line-height: 1.05; letter-spacing: -.02em; font-weight: 800; margin: 0 }
+  header p { margin: 8px 0 0; font-size: 18px; line-height: 1.4; min-height: 1.4em }
+  button { font: 700 15px/1 inherit; font-family: inherit; font-size: 13.3333px; height: 40px; padding: 0 18px; border-radius: 14px; border: 1px solid #a5755d; background: none; color: inherit; cursor: pointer; white-space: nowrap }
+  button:hover { background: #ffffff14 } button:focus-visible { outline: 2px solid var(--warm); outline-offset: 2px }
+  h2 { font-size: 19px; margin: 0 0 12px 4px }
+  .two { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: clamp(24px, 2.6vw, 52px); align-items: start }
+  .box { background: var(--dark); border-radius: 26px 32px 28px 34px; box-shadow: 0 0 0 3px var(--rim), 0 14px 26px -8px #1c0d0b }
+  [hidden] { display: none !important }
+
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums }
+  th { font-size: 14px; font-weight: 600; color: var(--soft); text-align: right; padding: 14px 0 8px } td { padding: 6px 0; border-top: 1px solid #ffffff12; text-align: right; font-size: 16px }
+  th:first-child, td:first-child { padding-left: 20px; text-align: left } th:last-child, td:last-child { padding-right: 24px }
+  .c-n { width: 52px } .c-p { width: 88px } .c-a { width: 96px } .avg, th.a { padding-right: 14px } .c-s { width: 34px } .c-r { width: 78px } .c-c { width: 92px }
+  td img { display: block; width: 74px; height: 44px; object-fit: cover; border-radius: 10px }
+  .name { text-align: left; font-weight: 700; font-size: 17px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap } th.name { font-size: 14px; font-weight: 600 }
+  .avg { font-size: 22px; font-weight: 800; color: var(--warm) } .none td { color: #f0cfa6b0; } .none .name { font-weight: 600 } .none img { opacity: .55 }
+  .s { text-align: center } .s i { display: grid; place-items: center; width: 26px; height: 26px; margin: 0 auto; border-radius: 50%; font-style: normal; font-size: 14px; font-weight: 700; background: var(--warm); color: #35211b } .s i.o { width: 6px; height: 6px; background: #fdf3df33 }
+  .crown { color: var(--warm) } .crown svg, .best svg { width: 18px; height: 18px; fill: var(--warm); stroke: var(--warm); stroke-width: 1.8; stroke-linejoin: round; vertical-align: -3px; margin-right: 6px }
+
+  .people { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 20px; align-items: start }
+  article { padding: 18px 20px 18px }
+  article h3 { margin: 0; font-size: 20px; font-weight: 800; overflow-wrap: anywhere } article time { font-size: 14px; color: var(--soft) }
+  .top { display: flex; justify-content: space-between; align-items: baseline; gap: 14px } .top time { white-space: nowrap }
+  .best { margin: 8px 0 0; font-size: 16px; font-weight: 700; color: var(--warm) }
+  blockquote { margin: 10px 0 0; font-size: 17px; line-height: 1.42; overflow-wrap: anywhere; white-space: pre-line }
+  ul { list-style: none; margin: 14px 0 0; padding: 12px 0 0; border-top: 1px solid #ffffff1f; display: grid; grid-template: repeat(5, auto) / 1fr 1fr; grid-auto-flow: column; gap: 5px 26px; font-size: 14px }
+  li { display: grid; grid-template-columns: minmax(0, 1fr) 14px; gap: 8px; font-variant-numeric: tabular-nums } li b { text-align: right; color: var(--warm) } li.no { color: #f0cfa6a6 } li.no b { color: inherit; font-weight: 400 }
+
+  #talk { max-width: 620px; padding: 30px 34px; margin-top: 8px } #talk h2 { font-size: 24px; margin: 0 0 8px } #talk p { margin: 0; font-size: 17px; line-height: 1.5 }
+  @media (max-width: 1200px) { .two { grid-template-columns: minmax(0, 1fr) } }
+  @media (max-width: 640px) { header { display: block } header button { margin-top: 14px } .c-p, .c-s, td.p, th.p, td.s, th.s { display: none } th:last-child, td:last-child { padding-right: 16px } .c-n { width: 48px } .c-a { width: 66px } .c-r { width: 64px } .c-c { width: 72px } .avg, th.a { padding-right: 0 } th:first-child, td:first-child { padding-left: 16px } }
+</style></head>
+<body>
+<main>
+  <header><div><h1>Votes for the ten small worlds</h1><p id="sum" role="status"></p></div><button id="again" type="button">Refresh</button></header>
+  <section class="box" id="talk" hidden><h2></h2><p></p></section>
+  <div class="two" id="all" hidden>
+    <section><h2>Ranking</h2><div class="box"><table>
+      <colgroup><col class="c-n"><col class="c-p"><col><col class="c-a"><col class="c-s"><col class="c-s"><col class="c-s"><col class="c-s"><col class="c-s"><col class="c-r"><col class="c-c"></colgroup>
+      <thead><tr><th scope="col" aria-label="Place"></th><th class="p" aria-label="Picture"></th><th scope="col" class="name">Demo</th><th scope="col" class="a">Average</th><th scope="col" class="s" aria-label="Gave 1">1</th><th scope="col" class="s" aria-label="Gave 2">2</th><th scope="col" class="s" aria-label="Gave 3">3</th><th scope="col" class="s" aria-label="Gave 4">4</th><th scope="col" class="s" aria-label="Gave 5">5</th><th scope="col">Ratings</th><th scope="col">Crowns</th></tr></thead>
+      <tbody id="rank"></tbody></table></div></section>
+    <section><h2>Everybody's votes</h2><div class="people" id="people"></div></section>
+  </div>
+</main>
+<script src="kit.js"></script>
+<script src="store.js"></script>
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id), LIST = K.LIST, NAME = Object.fromEntries(LIST)
+  const CROWN = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 18.6h14.8L21 8.4l-5 3.7-4-6.7-4 6.7-5-3.7z"/></svg>'
+  // names and notes come from strangers: everything goes in as text, never as HTML
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n }
+  const crowned = (n, text) => { n.innerHTML = CROWN; n.append(text); return n }
+  const talk = (title, text) => { $('all').hidden = true; $('talk').hidden = false; $('talk').firstChild.textContent = title; $('talk').lastChild.textContent = text; $('sum').textContent = '' }
+  const text = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '')
+  const clean = (b) => {
+    const r = typeof b.ratings === 'object' && b.ratings || {}, at = new Date(b.at || NaN)
+    return { name: text(b.name, 80), note: text(b.note, 2000), favourite: Object.hasOwn(NAME, b.favourite) ? b.favourite : null, at: isNaN(at) ? null : at, ratings: Object.fromEntries(LIST.map((d) => [d[0], Math.round(r[d[0]])]).filter((x) => x[1] >= 1 && x[1] <= 5)) }
+  }
+  const many = (n, one, more) => n + ' ' + (n === 1 ? one : more)
+
+  function show(list) {
+    const all = list.filter((b) => b && typeof b === 'object').map(clean).sort((a, b) => (b.at || 0) - (a.at || 0))
+    const rows = LIST.map(([id, name]) => { const got = all.map((b) => b.ratings[id]).filter(Boolean); return { id, name, got, avg: got.length ? got.reduce((a, b) => a + b, 0) / got.length : 0, crowns: all.filter((b) => b.favourite === id).length } })
+    rows.sort((a, b) => b.avg - a.avg || b.crowns - a.crowns || b.got.length - a.got.length)
+    if (!all.length) return talk('No votes yet', 'As soon as somebody sends their votes, the ranking and their words show up here.')
+    $('talk').hidden = true; $('all').hidden = false
+    const same = (a, b) => a.avg === b.avg && a.crowns === b.crowns && a.got.length === b.got.length, first = rows.filter((r) => r.got.length && same(r, rows[0]))
+    $('sum').textContent = many(all.length, 'person has', 'people have') + ' voted. ' + (first.length === 1 ? `${first[0].name} leads with ${first[0].avg.toFixed(1)} of 5${first[0].crowns ? ' and ' + many(first[0].crowns, 'crown', 'crowns') : ''}.` : first.length ? first.map((r) => r.name).join(' and ') + ' share the lead.' : '')
+    let place = 0
+    $('rank').replaceChildren(...rows.map((r, i) => {
+      const tr = el('tr', r.got.length ? '' : 'none'), pic = el('img'), p = el('td', 'p'); pic.src = `thumbs/${r.id}.jpg`; pic.alt = ''; p.append(pic)
+      if (!i || !same(r, rows[i - 1])) place = i + 1
+      tr.append(el('td', '', r.got.length ? place : ''), p, el('td', 'name', r.name), el('td', 'avg', r.got.length ? r.avg.toFixed(1) : ''))
+      for (let n = 1; n <= 5; n++) { const c = r.got.filter((x) => x === n).length, td = el('td', 's'), dot = el('i', c ? '' : 'o', c || undefined); td.append(dot); tr.append(td) }
+      tr.append(el('td', '', r.got.length || 'none'), r.crowns ? crowned(el('td', 'crown'), r.crowns) : el('td')); return tr
+    }))
+    $('people').replaceChildren(...all.map((b) => {
+      const a = el('article', 'box'), top = el('div', 'top'); top.append(el('h3', '', b.name || 'No name given'))
+      if (b.at) { const t = el('time', '', b.at.toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })); t.dateTime = b.at.toISOString(); top.append(t) }
+      a.append(top); if (b.favourite) a.append(crowned(el('p', 'best'), NAME[b.favourite])); if (b.note) a.append(el('blockquote', '', b.note))
+      const ul = el('ul'); for (const [id, name] of LIST) { const li = el('li', b.ratings[id] ? '' : 'no'); li.append(el('span', '', name), el('b', '', b.ratings[id] || '–')); if (!b.ratings[id]) li.lastChild.setAttribute('aria-label', 'not rated'); ul.append(li) }
+      a.append(ul); return a
+    }))
+  }
+
+  let turn = 0
+  async function open() {
+    const me = ++turn; let key = location.hash.slice(1); try { key = decodeURIComponent(key) } catch (_) {}
+    if (!key) return talk('The key is missing', 'Open this page with the full link. The key is the part after the # sign.')
+    if (!window.VOTES || typeof window.VOTES.results !== 'function') return talk('Votes are not connected here', 'This copy of the page cannot reach the vote box. Open it from the web address where the demos are played.')
+    $('sum').textContent = 'Opening the votes…'; $('again').disabled = true
+    try { const list = await window.VOTES.results(key); if (me === turn) show(Array.isArray(list) ? list : []) } catch (e) {
+      if (me !== turn) return
+      // fetch reports a missing connection as a TypeError; anything else is the vote box saying no
+      if (navigator.onLine === false || e instanceof TypeError) talk('The vote box cannot be reached', 'Check the internet connection, then press Refresh.')
+      else talk('This key does not open the votes', 'Check the part after the # sign in the link. If it is right, the vote box may have a problem: press Refresh in a minute.')
+    } finally { if (me === turn) $('again').disabled = false }
+  }
+  $('again').addEventListener('click', open); addEventListener('hashchange', open); open()
+})()
+</script>
+</body></html>

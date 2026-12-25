@@ -1,0 +1,59 @@
+/* The stars, the crown and the row that sends. In a demo they look like the other buttons, on the start page like a
+   small sign on the frame of each chamber. */
+.v-rate, .v-sign, .v-send { --v-cream: #fdf3df; --v-gold: #ffc677; --v-dark: #2b1814; --v-rim: #7d4f3a; color: var(--v-cream) }
+.v-rate [hidden], .v-sign[hidden], .v-sign [hidden], .v-send[hidden], .v-send [hidden] { display: none !important }
+
+/* five stars */
+.v-stars { display: flex; -webkit-touch-callout: none }
+.v-stars label { position: relative; display: grid; place-items: center; width: 24px; height: 34px; cursor: pointer }
+.v-stars input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer }
+.v-stars svg { width: 19px; height: 19px; overflow: visible; fill: transparent; stroke: #fdf3df99; stroke-width: 1.8; stroke-linejoin: round; transition: transform .16s cubic-bezier(.2, 1.6, .4, 1) }
+.v-stars .on svg { fill: var(--v-gold); stroke: var(--v-gold) }
+.v-stars.hot .on svg { transform: scale(1.12) }
+.v-stars input:focus-visible + svg { outline: 2px solid var(--v-gold); outline-offset: 2px; border-radius: 5px }
+.v-stars.pop .on svg { animation: v-pop .34s cubic-bezier(.2, 1.6, .4, 1) backwards }
+.v-stars.pop label:nth-child(2) svg { animation-delay: .03s } .v-stars.pop label:nth-child(3) svg { animation-delay: .06s } .v-stars.pop label:nth-child(4) svg { animation-delay: .09s } .v-stars.pop label:nth-child(5) svg { animation-delay: .12s }
+@keyframes v-pop { 0% { transform: scale(.6) } }
+
+/* in a demo: anchored at the buttons, so the stars never move while the words beside them change */
+.v-rate { flex: none; display: flex; align-items: center; height: 38px; padding: 0 7px; background: #1b1613cc; border: 1px solid #fbf3e426; border-radius: 10px; font-size: 14px; font-weight: 600 }
+.v-say { width: 165px; padding: 0 8px 0 7px; text-align: right; white-space: nowrap; color: #fdf3dfd9 }
+.v-say a { color: var(--v-gold); text-underline-offset: 3px }
+.v-say a:focus-visible { outline: 2px solid var(--v-gold); outline-offset: 2px; border-radius: 3px }
+@media (max-width: 1400px) { .v-say:not(.ask) { display: none } .v-say { width: auto } }
+@media (max-width: 1100px) { .v-say { display: none } }
+@media (max-width: 860px) { .v-rate { position: absolute; left: 0; top: 44px } .k-feel, .k-say { top: 104px } }
+
+/* on the start page: a sign on the lower edge of the picture; 60% of the width is where that edge is */
+.v-sign { position: absolute; right: 20px; top: -14px; margin-top: 60%; height: 28px; display: flex; align-items: center; padding: 0 8px; background: var(--v-dark); border-radius: 14px; box-shadow: 0 0 0 3px var(--v-rim) }
+.v-sign .v-stars label { width: 20px; height: 28px } .v-sign .v-stars svg { width: 16px; height: 16px }
+.v-not { font-size: 13px; padding: 0 3px; color: #f0cfa6 }
+.v-crown { display: grid; place-items: center; width: 27px; height: 28px; margin: 0 2px 0 -3px; padding: 0; border: 0; background: none; cursor: pointer }
+.v-crown svg { width: 18px; height: 18px; fill: transparent; stroke: #fdf3df80; stroke-width: 1.8; stroke-linejoin: round; transition: transform .16s cubic-bezier(.2, 1.6, .4, 1) }
+.v-crown:hover svg { stroke: var(--v-gold); transform: scale(1.15) }
+.v-crown[aria-pressed=true] svg { fill: var(--v-gold); stroke: var(--v-gold) }
+.v-crown:focus-visible { outline: 2px solid var(--v-gold); outline-offset: -1px; border-radius: 9px }
+.v-best .v-sign { box-shadow: 0 0 0 3px var(--v-gold) }
+/* room for a finger */
+@media (pointer: coarse) {
+  .v-sign { height: 38px; top: -22px; border-radius: 19px } .v-sign .v-stars label { width: 28px; height: 38px } .v-sign .v-stars svg { width: 19px; height: 19px } .v-crown { width: 36px; height: 38px } .v-crown svg { width: 21px; height: 21px }
+}
+
+/* the row that sends takes its room from the gaps, so the page still fits one screen */
+@media (min-width: 1081px) { main.v-on { padding-bottom: 14px } .v-on header { height: clamp(140px, 16vh, 180px) } .v-on .low { margin-top: 20px !important } }
+.v-send { position: sticky; bottom: 14px; z-index: 3; margin-top: 14px; display: grid; grid-template-columns: minmax(200px, 300px) 190px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 8px 8px 18px; background: var(--v-dark); border-radius: 22px 26px 24px 28px; box-shadow: 0 0 0 3px var(--v-rim), 0 14px 26px -8px #1c0d0b }
+.v-send p { margin: 0; font-size: 15px; line-height: 1.25; text-wrap: balance }
+.v-send input, .v-send textarea, .v-send button { font-size: 13.3333px }      /* what Chrome uses here by itself; Safari would write 11px */
+.v-send input, .v-send textarea { font: 400 15px/1.35 inherit; font-family: inherit; color: var(--v-cream); background: #4a2e26; border: 1px solid #8a5b46; border-radius: 12px; padding: 0 13px; height: 40px; width: 100%; min-width: 0 }
+.v-send textarea { grid-column: 1 / -1; color-scheme: dark; height: auto; padding: 10px 13px; resize: none }
+.v-send ::placeholder { color: #e6cdb2; opacity: 1 }
+.v-send div { display: flex; gap: 8px }
+.v-send button { font: 700 15px/1 inherit; font-family: inherit; height: 40px; padding: 0 18px; border-radius: 14px; border: 1px solid #8a5b46; background: none; color: var(--v-cream); cursor: pointer; white-space: nowrap }
+.v-send .v-go { min-width: 142px; background: var(--v-gold); border-color: var(--v-gold); color: #35211b }
+.v-send .v-go:hover { background: #ffd699 } .v-send button:active { transform: translateY(1px) }
+.v-send .v-go[aria-disabled=true] { background: none; border-color: #8a5b46; color: #f0cfa6; cursor: default; transform: none }
+.v-send :focus-visible { outline: 2px solid var(--v-gold); outline-offset: 2px }
+@media (max-width: 1080px) { .v-send { position: static; margin-top: 30px; grid-template-columns: 1fr 1fr; padding: 16px } .v-send p, .v-send div { grid-column: 1 / -1 } }
+@media (max-width: 560px) { .v-send { grid-template-columns: 1fr } .v-send .v-go { flex: 1 } }
+@media (pointer: coarse) { .v-send input, .v-send button { height: 46px } .v-send input, .v-send textarea { font-size: 16px } }      /* below 16 px a phone zooms in on the field */
+@media (prefers-reduced-motion: reduce) { .v-stars svg, .v-crown svg { transition: none } .v-stars.pop .on svg { animation: none } }

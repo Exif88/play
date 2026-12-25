@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Mole Train · Ten small worlds</title><meta name="description" content="Drill through the dark while your finds roll along behind."><meta name="theme-color" content="#15110f"><link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="kit.css"></head><body>
+<script src="kit.js"></script>
+<script>
+'use strict'
+const { clamp, lerp, damp, rand, randi, TAU, audio: A } = K
+// seen from above: solid earth with height, a rover that bites through it, and everything it finds trailing behind
+const W = 400, H = 400, CS = 9, WW = W * CS, VIEW = 780, HOME = { x: WW / 2, y: WW / 2 }
+const d = new Float32Array(W * H), hard = new Float32Array(W * H), px = new Uint8Array(W * H * 4)
+const LW = 100, LH = 100; let sh, tG, tS, L, y0 = 0, y1 = H, zoom = 1
+const cam = { x: HOME.x - 700, y: HOME.y - 400 }
+const me = { x: HOME.x + 40, y: HOME.y + 60, vx: 0, vy: 0, a: 0, spin: 0, load: 0, sq: new K.Spring(0, 260, 12), r: 23, buzz: 0 }
+const ores = [], train = [], chips = [], dust = [], marks = [], fly = [], sparks = []
+let stock = 0, sent = 0, drill, motor, full = 0
+const PARTS = [[3, 'lamp', -150, -70, 'A lamp'], [6, 'lamp', 160, -50, 'Another lamp'], [10, 'garden', -165, 70, 'A vegetable patch'], [15, 'shop', 175, 60, 'A workshop'], [21, 'lamp', 60, 146, 'A lamp by the path'], [28, 'mill', -80, -150, 'A windmill'], [36, 'tree', 105, -140, 'An apple tree'], [46, 'pond', -120, 160, 'A pond']]
+const built = [], posts = [{ x: HOME.x - 4, y: HOME.y - 34, r: 46 }], SIZE = { lamp: 6, garden: 40, shop: 34, mill: 20, tree: 9, pond: 46 }
+const rumble = (g, v) => { g.trauma = Math.max(g.trauma, v * g.feel.shake) }      // a steady tremble that never builds up
+// every part of home waits as a ring of dots, one per find; each find fills the next dot
+const from = (i) => (i ? PARTS[i - 1][0] : 0), partOf = (n) => { let i = 0; while (i < PARTS.length && n >= PARTS[i][0]) i++; return i }
+const dot = (i, k) => { const p = PARTS[i], n = p[0] - from(i), a = k / n * TAU - Math.PI / 2, r = 24 + n * 2; return [HOME.x + p[2] + Math.cos(a) * r, HOME.y + p[3] + Math.sin(a) * r * 0.55] }
+const clear = (x, y, r) => { const c = Math.ceil(r / CS) + 3, ci = x / CS | 0, cj = y / CS | 0; for (let j = Math.max(5, cj - c); j <= Math.min(H - 6, cj + c); j++) for (let i = Math.max(5, ci - c); i <= Math.min(W - 6, ci + c); i++) { const k = j * W + i, v = clamp(0.5 + (Math.hypot((i + 0.5) * CS - x, (j + 0.5) * CS - y) - r) / 20); if (v < d[k]) { d[k] = v; put(k); if (j < y0) y0 = j; if (j + 1 > y1) y1 = j + 1 } } }
+const cap = 18
+const ORE = [['#ffb84d', '#fff0b0'], ['#6fe0d0', '#dffff6'], ['#ff8a9e', '#ffe0e4'], ['#b79bff', '#efe6ff']]
+
+const at = (x, y) => { x = clamp(x / CS - 0.5, 0, W - 1.001); y = clamp(y / CS - 0.5, 0, H - 1.001); const i = x | 0, j = y | 0, u = x - i, v = y - j, k = j * W + i; return (d[k] * (1 - u) + d[k + 1] * u) * (1 - v) + (d[k + W] * (1 - u) + d[k + W + 1] * u) * v }
+const grad = (x, y) => { const e = 9, gx = at(x + e, y) - at(x - e, y), gy = at(x, y + e) - at(x, y - e), l = Math.hypot(gx, gy) || 1; return [gx / l, gy / l, l / (2 * e)] }
+const put = (k) => { const o = k * 4; px[o] = d[k] * 255; px[o + 1] = hard[k] * 255 }
+
+const FRAG = `
+uniform sampler2D G,S;uniform vec2 cam,view;uniform float ww,t;uniform vec4 me;uniform vec3 nose;uniform vec2 home;
+const float FH=30.;
+float D(vec2 p){return texture(G,p/ww).r;}
+vec3 slab(vec2 p){vec2 i=floor(p),f=fract(p);float a=9.,b=9.,id=0.;for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){vec2 g=vec2(x,y);float l=length(g+vec2(h21(i+g),h21(i+g+7.7))*.86-f);if(l<a){b=a;a=l;id=h21(i+g+3.3);}else if(l<b)b=l;}return vec3(a,b-a,id);}
+void main(){
+  vec2 p=cam+v*view;
+  vec2 q=p-nose.xy;float near=exp(-dot(q,q)/2600.)*nose.z;p+=vec2(sin(p.y*.21+t*83.),cos(p.x*.23+t*79.))*near*2.4;   // earth shivers at the drill
+  vec4 g=texture(G,p/ww);float dd=g.r;
+  float hd=length(p-home);
+  // how far up the wall face are we? walls stand up from the floor and show their front
+  float face=0.,fk=0.;if(dd<.5){for(int i=1;i<=9;i++){float k=float(i)/9.*FH;if(D(p-vec2(0,k))>.5){face=1.;fk=1.-k/FH;break;}}}
+  float topS=smoothstep(.47,.53,dd);
+  vec2 lp=face>0.?p+vec2(0,(fk)*FH*.9+4.):p;       // light is taken at the foot of the wall
+  // floor
+  float n=fbm(p*.018),peb=cell(p*.05);
+  vec3 fl=mix(vec3(.40,.27,.21),vec3(.53,.37,.27),n);fl*=.9+.16*vn(p*.12);fl=mix(fl,fl*1.35+.03,smoothstep(.17,.1,peb));
+  float gr=smoothstep(265.,190.,hd+70.*(fbm(p*.02)-.5));vec3 grass=mix(vec3(.33,.47,.23),vec3(.50,.62,.30),fbm(p*.03+4.));grass*=.88+.22*vn(vec2(p.x*.5,p.y*.16));fl=mix(fl,grass,gr);
+  float path=smoothstep(66.,58.,hd+8.*vn(p*.06));fl=mix(fl,mix(vec3(.50,.40,.29),vec3(.76,.64,.48),smoothstep(.52,.36,cell(p*.052))),path);
+  float ao=0.;for(int i=0;i<8;i++){float a=float(i)*.785;ao+=smoothstep(.2,.8,D(p+vec2(cos(a),sin(a))*20.));}fl*=1.-ao*.062;
+  // faces: strata, pebbles
+  vec3 soil=mix(vec3(.45,.27,.19),vec3(.60,.37,.24),fbm(p*.02+7.)),stone=mix(vec3(.35,.34,.45),vec3(.48,.46,.58),vn(p*.03));
+  float hh=smoothstep(.42,.6,g.g+.14*(vn(p*.09)-.5));float hf=smoothstep(.42,.6,texture(G,(p-vec2(0,FH*(1.-fk)+8.))/ww).g);
+  vec3 fc=mix(soil,stone,hf)*(.55+.25*fk);fc*=.88+.24*vn(vec2(p.x*.08,fk*5.+p.x*.01));fc=mix(fc,fc*1.4,smoothstep(.2,.1,cell(vec2(p.x*.05,(fk*FH+p.y)*.05))));fc*=.65+.35*smoothstep(0.,.35,1.-(1.-fk));
+  // tops
+  float e=11.;vec2 nr=vec2(D(p+vec2(e,0))-D(p-vec2(e,0)),D(p+vec2(0,e))-D(p-vec2(0,e)));
+  vec3 tp=mix(soil*.86,stone*.86,hh);tp*=.86+.22*vn(p*.07);tp=mix(tp,tp*1.32+.02,smoothstep(.19,.1,cell(p*.043))*(1.-hh));if(hh>.01){vec3 sl=slab(p*.02+.3*vec2(vn(p*.05),vn(p*.05+9.)));tp=mix(tp,tp*(.84+.36*sl.z)*mix(.62,1.,smoothstep(0.,.13,sl.y)),hh);}
+  float gt=smoothstep(420.,250.,hd+120.*(fbm(p*.012+3.)-.5));tp=mix(tp,mix(vec3(.23,.37,.20),vec3(.40,.53,.26),fbm(p*.04))*(.9+.2*vn(p*.4)),gt*(1.-hh*.6));
+  tp+=vec3(1.,.82,.58)*.24*smoothstep(0.,.8,nr.y+nr.x*.3)*0.+vec3(1.,.85,.62)*.30*smoothstep(.9,.5,dd)*smoothstep(.1,.9,length(nr));
+  tp*=mix(1.14,.74,smoothstep(.55,1.,dd));
+  // light: what spreads through the tunnels, plus the headlamps with real shadows
+  vec3 amb=texture(S,lp/ww).rgb*vec3(1.62,1.60,1.86);
+  vec2 to=me.xy-lp;float l=length(to);vec2 dir=to/max(l,1.);float occ=0.;float st=min(l-26.,520.)/20.;for(int i=1;i<20;i++){vec2 s=lp+dir*(st*float(i)+4.*h21(v*917.));occ+=smoothstep(.44,.62,D(s));}
+  float vis=exp(-occ*1.5);float ang=dot(-dir,vec2(cos(me.z),sin(me.z)));
+  float cone=smoothstep(.52,.93,ang)*exp(-l*l/300000.)*1.75+exp(-l*l/12000.)*.9;
+  vec3 lamp=vec3(1.,.80,.52)*cone*mix(vis,.32,topS);
+  vec3 L=amb+lamp;
+  vec3 c=mix(mix(fl,fc,face),tp,topS);
+  c*=L;
+  float aa=fwidth(dd)+.01;float line=smoothstep(aa*3.,0.,abs(dd-.5));c=mix(c,c*.45,line*.55*(1.-face));
+  if(face>0.)c*=1.-.35*smoothstep(.16,.0,fk);
+  c+=vec3(1.,.5,.2)*near*.10;c*=1.-.28*pow(length(v-.5)*1.3,3.);c=1.-exp(-max(c,0.)*1.42);O=vec4(pow(c,vec3(.92)),1);}`
+
+function init(g) {
+  K.seedNoise(77)
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const k = y * W + x, X = (x + 0.5) * CS - HOME.x, Y = (y + 0.5) * CS - HOME.y, r = Math.hypot(X, Y * 1.12), room = r - 235 - K.fbm(x * 0.05, y * 0.05, 3) * 70
+    let v = clamp(0.5 + room / 34); const cave = Math.abs(K.fbm(x * 0.022 + 3, y * 0.022, 3)); if (r > 420) v = Math.min(v, clamp(0.5 + (cave - 0.035) * 16))
+    if (Math.abs(X) < 34 && Y > 100 && Y < 420) v = Math.min(v, clamp(0.5 + (Math.abs(X + Math.sin(Y * 0.02) * 16) - 26) / 20))
+    if (x < 5 || y < 5 || x > W - 6 || y > H - 6) v = 1
+    d[k] = v; hard[k] = r < 330 ? 0 : clamp(0.5 + (K.fbm(x * 0.028 + 60, y * 0.028, 3) - 0.14) * 3.6); put(k)
+  }
+  for (let i = 0; i < 300; i++) { const x = rand(80, WW - 80), y = rand(80, WW - 80), r = K.dist(x, y, HOME.x, HOME.y); if (r < 330 || at(x, y) < 0.9) continue; const kind = r < 700 ? randi(0, 1) : randi(0, 3), n = randi(2, 5); for (let j = 0; j < n; j++) { const X = x + rand(-34, 34), Y = y + rand(-34, 34); if (at(X, Y) > 0.7) ores.push({ x: X, y: Y, z: 0, vz: 0, vx: 0, vy: 0, k: kind, on: 0, a: rand(TAU), s: rand(0.85, 1.25), p: rand(9) }) } }
+  sh = K.shader(g.glc, FRAG); tG = sh.texture('G', W, H, 'rgba8', px); L = new K.Light(LW, LH); tS = sh.texture('S', LW, LH, 'rgba8', L.px)
+  drill = A.loop({ type: 'bandpass', q: 1.1, f: 340, tone: 0.16, wave: 'sawtooth' }); motor = A.loop({ type: 'lowpass', q: 1.5, f: 130, tone: 0.55 })
+}
+
+function carve(x, y, R, pw, dt) {
+  const rc = Math.ceil(R / CS) + 1, ci = x / CS | 0, cj = y / CS | 0; let got = 0, stone = 0
+  for (let j = Math.max(5, cj - rc); j <= Math.min(H - 6, cj + rc); j++) for (let i = Math.max(5, ci - rc); i <= Math.min(W - 6, ci + rc); i++) { const X = (i + 0.5) * CS, Y = (j + 0.5) * CS, q = ((X - x) ** 2 + (Y - y) ** 2) / (R * R); if (q >= 1) continue; const k = j * W + i; if (d[k] <= 0) continue; const n = Math.min(d[k], (1 - q * q) * pw * dt / (1 + hard[k] * 2.6)); d[k] -= n; got += n; if (hard[k] > 0.5) stone += n; put(k); if (j < y0) y0 = j; if (j + 1 > y1) y1 = j + 1
+    if (Math.random() < n * 0.5 && chips.length < 420) { const a = me.a + Math.PI + rand(-1.25, 1.25), s = rand(50, 230); chips.push({ x: X, y: Y, z: rand(6, 22), vx: Math.cos(a) * s, vy: Math.sin(a) * s, vz: rand(60, 220), r: rand(2, 5.6), a: rand(TAU), t: 0, c: hard[k] > 0.5 ? K.pick(['#706b88', '#8a86a2', '#5b5672']) : K.pick(['#8f5c3f', '#75482f', '#a9714c']) }) } }
+  return [got, stone]
+}
+
+function update(dt, g) {
+  const p = g.p, wx = p.x / zoom + cam.x, wy = p.y / zoom + cam.y
+  let ix = g.key('KeyD', 'ArrowRight') - g.key('KeyA', 'ArrowLeft'), iy = g.key('KeyS', 'ArrowDown') - g.key('KeyW', 'ArrowUp'), th = Math.hypot(ix, iy)
+  if (p.l || p.r) { const dx = wx - me.x, dy = wy - me.y, l = Math.hypot(dx, dy); ix = dx / (l || 1); iy = dy / (l || 1); th = clamp((l - 16) / 90) } else if (th) { ix /= th; iy /= th; th = 1 }
+  // the nose swings round, then the weight follows
+  if (th > 0.05) me.a += clamp(K.angle(me.a, Math.atan2(iy, ix)), -1, 1) * (1 - Math.exp(-8.5 * dt)) * (1 - me.load * 0.35)
+  const ca = Math.cos(me.a), sa = Math.sin(me.a), nx = me.x + ca * 25, ny = me.y + sa * 25, slow = Math.hypot(me.vx, me.vy) < 45
+  // the drill bites on whatever the front touches, shoulders included; wedged for a moment, it bites all round
+  let push = false; if (th > 0.05) for (let i = -2; i < 3 && !push; i++) push = at(me.x + Math.cos(me.a + i * 0.5) * 34, me.y + Math.sin(me.a + i * 0.5) * 34) > 0.3
+  me.wedge = th > 0.3 && slow ? (me.wedge || 0) + dt : 0; if (me.wedge > 0.25) push = true
+  let got = 0, stone = 0; if (push) { [got, stone] = carve(nx, ny, 33 * g.feel.size, 7.6 * g.feel.power, dt); if (me.wedge > 0.25) carve(me.x, me.y, 38 * g.feel.size, 6 * g.feel.power, dt) }
+  const bite = clamp(got * 2.4); me.load = damp(me.load, push ? clamp(0.55 + bite * 0.4) : 0, 12, dt); me.buzz = damp(me.buzz, push ? 1 : 0, 16, dt); me.spin += dt * (th > 0.05 || push ? 26 : 2)
+  const top = 300 * (1 - me.load * 0.42), F = th * top * 5.2; me.vx += ca * F * dt; me.vy += sa * F * dt
+  // grip: rolls forward easily, slides sideways only a little
+  const fw = me.vx * ca + me.vy * sa, sd = -me.vx * sa + me.vy * ca, f2 = fw * Math.exp(-(5.2) * dt), s2 = sd * Math.exp(-9 * dt); me.vx = ca * f2 - sa * s2; me.vy = sa * f2 + ca * s2
+  me.x += me.vx * dt; me.y += me.vy * dt
+  for (let i = 0; i < 12; i++) { const a = i / 12 * TAU, X = me.x + Math.cos(a) * me.r, Y = me.y + Math.sin(a) * me.r, v = at(X, Y); if (v > 0.5) { const [gx, gy, l] = grad(X, Y), q = Math.min(5, (v - 0.5) / Math.max(l, 0.012)) * 0.5; me.x -= gx * q; me.y -= gy * q; const vn = me.vx * gx + me.vy * gy; if (vn > 0) { me.vx -= vn * gx; me.vy -= vn * gy } } }
+  for (const q of posts) { const dx = me.x - q.x, dy = me.y - q.y, l = Math.hypot(dx, dy) || 1, m = q.r + me.r - l; if (m > 0) { me.x += dx / l * m; me.y += dy / l * m; const vn = (me.vx * dx + me.vy * dy) / l; if (vn < 0) { me.vx -= vn * dx / l; me.vy -= vn * dy / l } } }
+  me.sq.step(dt); const sp = Math.hypot(me.vx, me.vy)
+  // breaking through into open space: a lurch, a puff, a soft thud
+  me.dug = push ? Math.min(1, (me.dug || 0) + dt * 2) : me.dug || 0
+  if (!push && me.dug > 0.5 && th > 0.05 && me.buzz < 0.5) { me.dug = 0; me.sq.kick(7); A.thud(0.16, 78); for (let q = 0; q < 9; q++) { const a = me.a + rand(-1.3, 1.3); dust.push({ x: nx, y: ny, vx: Math.cos(a) * rand(60, 190), vy: Math.sin(a) * rand(60, 190), r: rand(9, 17), t: 0 }) } } else if (!push && me.buzz < 0.1) me.dug = 0
+  if (push && got > 0.01) { const rock = stone > got * 0.5; rumble(g, rock ? 0.24 : 0.15); if (A.limit('bit', rock ? 64 : 58)) A.hit({ f: rock ? rand(850, 1700) : rand(320, 820), f2: 200, q: 1, g: 0.06 + bite * 0.07, d: 0.06 }); if (Math.random() < 0.4) dust.push({ x: nx + rand(-16, 16), y: ny + rand(-16, 16), vx: -ca * 50 + rand(-40, 40), vy: -sa * 50 + rand(-40, 40), r: rand(8, 18), t: 0 }); if (stone > got * 0.4 && Math.random() < 0.45) { const a = me.a + rand(-1.7, 1.7) + Math.PI; sparks.push({ x: nx + ca * 8, y: ny + sa * 8, vx: Math.cos(a) * rand(90, 340), vy: Math.sin(a) * rand(90, 340), t: 0 }) } }
+  drill.set(me.buzz * 0.055, 300 + me.load * 190 - (stone > got * 0.5 && got > 0 ? 90 : 0)); motor.set(0.022 + th * 0.03, 95 + sp * 0.32)
+  if (sp > 40 && (!marks.length || K.dist(marks[marks.length - 1].x, marks[marks.length - 1].y, me.x, me.y) > 11)) { marks.push({ x: me.x, y: me.y, a: me.a, t: g.t }); if (marks.length > 420) marks.shift() }
+
+  // finds: freed by the drill, they hop out and hook on
+  for (let i = ores.length - 1; i >= 0; i--) {
+    const o = ores[i]; if (Math.abs(o.x - me.x) > 900 || Math.abs(o.y - me.y) > 700) continue
+    if (!o.on) { if (at(o.x, o.y) < 0.45) { o.on = 1; o.t = 0; o.vz = rand(170, 250); const a = me.a + Math.PI + rand(-1, 1); o.vx = Math.cos(a) * rand(30, 90); o.vy = Math.sin(a) * rand(30, 90); A.tone({ f: 700, f2: 1200, g: 0.06, d: 0.09 }); g.shake(0.1) } continue }
+    o.t += dt; o.z += o.vz * dt; o.vz -= 720 * dt; if (o.z < 0) { o.z = 0; o.vz = o.vz < -70 ? -o.vz * 0.42 : 0; o.vx *= 0.6; o.vy *= 0.6 } o.x += o.vx * dt; o.y += o.vy * dt; o.a += o.vx * dt * 0.04; if (at(o.x, o.y) > 0.5) { const [gx, gy] = grad(o.x, o.y); o.x -= gx * 3; o.y -= gy * 3; o.vx *= -0.3; o.vy *= -0.3 }
+    const D = K.dist(o.x, o.y, me.x, me.y); if (o.t > 0.42 && D < 105) { if (train.length < cap) { ores.splice(i, 1); const tail = train[train.length - 1] || { x: me.x - ca * 26, y: me.y - sa * 26 }; train.push({ x: tail.x, y: tail.y, a: me.a, k: o.k, s: o.s, from: [o.x, o.y, o.z], t: 0, sq: new K.Spring(0, 300, 11) }); A.pluck(Math.min(train.length - 1, 10), { g: 0.12, base: 294 }) } else if (full <= 0) { full = 6; g.say('The train is full. Time to go home.') } }
+  }
+  full -= dt
+  // wagons: a loose chain. Each one is pulled by the one in front, slides along walls and makes room for the rover
+  let fx = me.x - ca * 15, fy = me.y - sa * 15
+  for (let i = 0; i < train.length; i++) {
+    const w = train[i], gap = 29; w.t += dt; w.sq.step(dt)
+    let dx = fx - w.x, dy = fy - w.y, l = Math.hypot(dx, dy) || 1
+    if (l > gap) { const m = (l - gap) / l; w.x += dx * m; w.y += dy * m }
+    const rx = w.x - me.x, ry = w.y - me.y, rl = Math.hypot(rx, ry) || 1; if (rl < 34 && w.t > 0.34) { const m = Math.min(34 - rl, 260 * dt); w.x += rx / rl * m; w.y += ry / rl * m }
+    for (let q = 0; q < 6; q++) { const a = q / 6 * TAU, X = w.x + Math.cos(a) * 10, Y = w.y + Math.sin(a) * 10, v = at(X, Y); if (v > 0.5) { const [gx, gy, gl] = grad(X, Y), m = Math.min(5, (v - 0.5) / Math.max(gl, 0.012)) * 0.5; w.x -= gx * m; w.y -= gy * m } }
+    for (const q of posts) { const X = w.x - q.x, Y = w.y - q.y, L0 = Math.hypot(X, Y) || 1, m = q.r + 11 - L0; if (m > 0) { w.x += X / L0 * m; w.y += Y / L0 * m } }
+    dx = fx - w.x; dy = fy - w.y; l = Math.hypot(dx, dy) || 1
+    if (l > gap * 1.7) { const m = (l - gap * 1.7) / l; w.x += dx * m; w.y += dy * m }              // caught on a corner: the pull wins
+    if (l > 11) w.a += K.angle(w.a, Math.atan2(dy, dx)) * (1 - Math.exp(-18 * dt))
+    if (w.t > 0.34 && !w.in) { w.in = true; w.sq.kick(-6) }
+    fx = w.x - Math.cos(w.a) * 3; fy = w.y - Math.sin(w.a) * 3
+  }
+  // home: the wagons empty themselves one after another, each find flies to its dot
+  if (train.length && K.dist(me.x, me.y, HOME.x, HOME.y) < 175) {
+    me.un = (me.un || 0) - dt
+    if (me.un <= 0) { me.un = 0.11; const w = train.shift(), i = partOf(sent), to = i < PARTS.length ? dot(i, sent - from(i)) : [HOME.x + 26, HOME.y - 104]; sent++; fly.push({ x: w.x, y: w.y, k: w.k, s: w.s, t: 0, to }); for (const q of train) q.sq.kick(2); A.hit({ f: 900, f2: 1600, q: 1, g: 0.06, d: 0.05 }) }
+  }
+  for (let i = fly.length - 1; i >= 0; i--) {
+    const f = fly[i]; f.t += dt * 1.9; if (f.t < 1) continue
+    fly.splice(i, 1); const n = built.length, part = PARTS[n]; stock++; if (!part) { silo.kick(5); A.pluck(stock % 6, { g: 0.11, base: 294 }); continue }
+    A.pluck(Math.min(stock - 1 - from(n), 9), { g: 0.12, base: 294 }); for (let q = 0; q < 4; q++) dust.push({ x: f.to[0], y: f.to[1], vx: rand(-50, 50), vy: rand(-40, 10), r: rand(4, 8), t: 0.2 })
+    if (stock < part[0]) continue
+    const b = { k: part[1], x: HOME.x + part[2], y: HOME.y + part[3], s: new K.Spring(0, 190, 10), born: g.t }; b.s.to = 1; built.push(b); posts.push({ x: b.x, y: b.y - 6, r: SIZE[b.k] }); clear(b.x, b.y - 10, b.k === 'lamp' ? 46 : 84); silo.kick(4); const next = PARTS[built.length]; if (next) clear(HOME.x + next[2], HOME.y + next[3], 58)
+    g.say(built.length === PARTS.length ? part[4] + ', and home is complete' : part[4] + ' for home'); for (let q = 0; q < 4; q++) A.pluck([0, 2, 4, 7][q] + 2, { when: 0.1 + q * 0.08, g: 0.1, send: 0.6, d: 0.8, base: 294 }); A.thud(0.3, 90)
+    for (let q = 0; q < 14; q++) { const a = q / 14 * TAU; dust.push({ x: b.x, y: b.y, vx: Math.cos(a) * 130, vy: Math.sin(a) * 80, r: rand(10, 18), t: 0 }) }
+  }
+  silo.step(dt); for (const b of built) b.s.step(dt)
+  for (let i = chips.length - 1; i >= 0; i--) { const c = chips[i]; c.t += dt; c.vz -= 760 * dt; c.x += c.vx * dt; c.y += c.vy * dt; c.z += c.vz * dt; c.a += c.vx * dt * 0.05; if (c.z < 0) { c.z = 0; c.vz = c.vz < -60 ? c.vz * -0.35 : 0; c.vx *= 0.55; c.vy *= 0.55 } if (c.t > 2.6) chips.splice(i, 1) }
+  for (let i = dust.length - 1; i >= 0; i--) { const q = dust[i]; q.t += dt * 1.5; q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= 1 - 3 * dt; q.vy *= 1 - 3 * dt; if (q.t > 1) dust.splice(i, 1) }
+  for (let i = sparks.length - 1; i >= 0; i--) { const q = sparks[i]; q.t += dt * 4; q.x += q.vx * dt; q.y += q.vy * dt; if (q.t > 1) sparks.splice(i, 1) }
+  zoom = Math.max(g.h / VIEW, g.w / WW); const vw = g.w / zoom, vh = g.h / zoom; cam.x = damp(cam.x, clamp(me.x + me.vx * 0.42 + (wx - me.x) * 0.1 - vw / 2, -30, WW + 30 - vw), 4, dt); cam.y = damp(cam.y, clamp(me.y + me.vy * 0.42 + (wy - me.y) * 0.1 - vh / 2, -110, WW + 80 - vh), 4, dt)
+}
+const silo = new K.Spring(0, 260, 10)
+
+function lights() {
+  for (let y = 0; y < LH; y++) for (let x = 0; x < LW; x++) { const k = (y * 4 + 2) * W + x * 4 + 2; L.t[y * LW + x] = d[k] > 0.5 ? 0.72 : 0.92 }
+  L.clear(); const S = CS * 4, add = (x, y, r, g, b) => L.add(x / S, y / S, r, g, b)
+  for (let a = 0; a < 8; a++) for (const r of [0, 90, 170]) add(HOME.x + Math.cos(a / 8 * TAU) * r, HOME.y + Math.sin(a / 8 * TAU) * r, 0.7, 0.62, 0.5)
+  for (const b of built) if (b.k === 'lamp') add(b.x, b.y, 1, 0.78, 0.48)
+  add(me.x, me.y, 0.62, 0.46, 0.3)
+  const o = (q, m) => { const c = K.rgb(ORE[q.k][0]); add(q.x, q.y, c[0] / 255 * m, c[1] / 255 * m, c[2] / 255 * m) }; for (const q of ores) if (Math.abs(q.x - me.x) < 1000 && Math.abs(q.y - me.y) < 640) o(q, 0.42); for (const q of train) o(q, 0.42)
+  L.run(2); for (let i = 0; i < L.n * 3; i++) if (L.l[i] < 0.27) L.l[i] = 0.27; tS(0, LH, L.bytes(200))
+}
+const gem = (ctx, x, y, s, k, a) => { ctx.save(); ctx.translate(x, y); ctx.scale(s, s); ctx.rotate(a); ctx.fillStyle = ORE[k][0]; ctx.beginPath(); ctx.moveTo(-9, 1); ctx.lineTo(-4, -8); ctx.lineTo(5, -8); ctx.lineTo(10, 0); ctx.lineTo(4, 8); ctx.lineTo(-5, 8); ctx.fill(); ctx.fillStyle = ORE[k][1]; ctx.beginPath(); ctx.moveTo(-9, 1); ctx.lineTo(-4, -8); ctx.lineTo(0, -1); ctx.fill(); ctx.fillStyle = '#0000002e'; ctx.beginPath(); ctx.moveTo(10, 0); ctx.lineTo(4, 8); ctx.lineTo(0, -1); ctx.fill(); ctx.restore() }
+function render(ctx, g) {
+  if (g.frame % 2) lights(); if (y1 > y0) { tG(y0, y1); y0 = H; y1 = 0 }
+  const cx = cam.x + g.sx / zoom, cy = cam.y + g.sy / zoom, ca = Math.cos(me.a), sa = Math.sin(me.a)
+  sh.draw({ cam: [cx, cy], view: [g.w / zoom, g.h / zoom], ww: WW, t: g.t, me: [me.x + ca * 20, me.y + sa * 20, me.a, 0], nose: [me.x + ca * 34, me.y + sa * 34, me.buzz], home: [HOME.x, HOME.y] })
+  ctx.clearRect(0, 0, g.w, g.h); ctx.save(); ctx.scale(zoom, zoom); ctx.translate(-cx, -cy); const vw = g.w / zoom, on = (x, y, m = 80) => x > cx - m && x < cx + vw + m && y > cy - m && y < cy + g.h / zoom + m
+  ctx.lineWidth = 6; ctx.lineCap = 'round'; for (const m of marks) { if (!on(m.x, m.y)) continue; ctx.strokeStyle = `rgba(30,16,14,${0.2 * clamp(1 - (g.t - m.t) / 26)})`; const c = Math.cos(m.a), s = Math.sin(m.a); ctx.beginPath(); for (const q of [-14, 14]) { ctx.moveTo(m.x - s * q - s * 4, m.y + c * q + c * 4); ctx.lineTo(m.x - s * q + s * 4, m.y + c * q - c * 4) } ctx.stroke() }
+  for (const o of ores) { if (!on(o.x, o.y)) continue; const tw = 0.5 + 0.5 * Math.sin(g.t * 2.2 + o.p); if (o.on) { ctx.fillStyle = 'rgba(20,10,14,.35)'; ctx.beginPath(); ctx.ellipse(o.x, o.y + 6, 9, 4, 0, 0, TAU); ctx.fill() } K.stamp(ctx, ORE[o.k][0], o.x, o.y - o.z, o.on ? 34 : 20 + tw * 9, o.on ? 0.5 : 0.26); if (!o.on) { ctx.fillStyle = 'rgba(28,14,18,.4)'; ctx.beginPath(); ctx.ellipse(o.x, o.y + 1, 13 * o.s, 11 * o.s, 0, 0, TAU); ctx.fill() } gem(ctx, o.x, o.y - o.z, o.s * (o.on ? 1 : 0.86), o.k, o.a) }
+  for (const c of chips) { ctx.fillStyle = 'rgba(20,10,14,.28)'; ctx.fillRect(c.x - c.r, c.y - 1, c.r * 2, 3) } for (const c of chips) { ctx.save(); ctx.translate(c.x, c.y - c.z); ctx.rotate(c.a); ctx.globalAlpha = clamp((2.6 - c.t) * 2); ctx.fillStyle = c.c; ctx.beginPath(); ctx.moveTo(-c.r, -c.r * 0.5); ctx.lineTo(c.r * 0.4, -c.r); ctx.lineTo(c.r, c.r * 0.5); ctx.lineTo(-c.r * 0.3, c.r); ctx.fill(); ctx.restore() }
+  drawPlots(ctx, g)
+  const near = Math.abs(HOME.x - me.x) < 1500 && Math.abs(HOME.y - me.y) < 1000, all = [{ y: me.y, r: 1 }]; for (let i = train.length - 1; i >= 0; i--) all.push({ y: train[i].y - 4, w: train[i] }); if (near) { all.push({ y: HOUSE.y, b: HOUSE }); for (const b of built) all.push({ y: b.k === 'pond' ? b.y - 60 : b.y, b }) }
+  for (const o of all.sort((a, b) => a.y - b.y)) o.r ? drawRover(ctx, g) : o.b ? drawBuilding(ctx, g, o.b) : drawWagon(ctx, o.w)
+  for (const q of dust) { ctx.fillStyle = `rgba(206,164,126,${0.24 * (1 - q.t)})`; ctx.beginPath(); ctx.arc(q.x, q.y, q.r * (0.7 + q.t), 0, TAU); ctx.fill() }
+  ctx.strokeStyle = '#ffdf9a'; ctx.lineWidth = 2; for (const q of sparks) { ctx.globalAlpha = 1 - q.t; ctx.beginPath(); ctx.moveTo(q.x, q.y); ctx.lineTo(q.x - q.vx * 0.03, q.y - q.vy * 0.03); ctx.stroke() } ctx.globalAlpha = 1
+  for (const f of fly) { const k = K.smooth(0, 1, f.t), X = lerp(f.x, f.to[0], k), Y = lerp(f.y, f.to[1], k) - Math.sin(f.t * Math.PI) * 74; K.stamp(ctx, ORE[f.k][0], X, Y, 34, 0.6); gem(ctx, X, Y, f.s * (1.1 - k * 0.3), f.k, f.t * 9) }
+  const wx = g.p.x / zoom + cam.x, wy = g.p.y / zoom + cam.y; ctx.strokeStyle = '#fff4dccc'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(wx, wy, g.p.l ? 8 : 12, 0, TAU); ctx.stroke(); ctx.fillStyle = '#fff4dc'; ctx.beginPath(); ctx.arc(wx, wy, 2, 0, TAU); ctx.fill()
+  // the way home: a small sign with a house on it
+  const hx = HOME.x - me.x, hy = HOME.y - me.y, hl = Math.hypot(hx, hy)
+  if (hl > 400) {
+    const a = Math.atan2(hy, hx), X = me.x + Math.cos(a) * 104, Y = me.y + Math.sin(a) * 104, big = train.length >= cap ? 1.12 + 0.12 * Math.sin(g.t * 6) : 1
+    ctx.save(); ctx.globalAlpha = clamp((hl - 400) / 120) * (train.length ? 1 : 0.6); ctx.translate(X, Y); ctx.scale(big, big); ctx.fillStyle = '#1b1613d9'; ctx.beginPath(); ctx.arc(0, 0, 15, 0, TAU); ctx.fill()
+    ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.moveTo(-8, 0); ctx.lineTo(0, -8); ctx.lineTo(8, 0); ctx.lineTo(5.5, 0); ctx.lineTo(5.5, 7); ctx.lineTo(-5.5, 7); ctx.lineTo(-5.5, 0); ctx.fill(); ctx.rotate(a); ctx.beginPath(); ctx.moveTo(27, 0); ctx.lineTo(18, -7); ctx.lineTo(18, 7); ctx.fill(); ctx.restore()
+  }
+  ctx.restore()
+}
+function drawWagon(ctx, w) {
+  const k = clamp(w.t / 0.34), s = 1 + clamp(w.sq.x * 0.06, -0.3, 0.3); ctx.save(); ctx.translate(w.x, w.y); ctx.fillStyle = 'rgba(20,10,14,.34)'; ctx.beginPath(); ctx.ellipse(0, 5, 14, 9, 0, 0, TAU); ctx.fill(); ctx.rotate(w.a); ctx.scale(k * s, k * (2 - s)); ctx.fillStyle = '#2f2530'; for (const q of [-11, 8]) for (const e of [-6, 6]) { ctx.beginPath(); ctx.roundRect(e - 4, q, 8, 4, 2); ctx.fill() } ctx.fillStyle = '#7b5140'; ctx.beginPath(); ctx.roundRect(-11, -9, 22, 18, 5); ctx.fill(); ctx.fillStyle = '#4c2f2a'; ctx.beginPath(); ctx.roundRect(-8, -6, 16, 12, 3); ctx.fill(); ctx.strokeStyle = '#c79a6a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(11, 0); ctx.lineTo(18, 0); ctx.stroke(); ctx.restore(); const h = Math.sin(k * Math.PI) * 40, X = lerp(w.from[0], w.x, k), Y = lerp(w.from[1], w.y, k) - lerp(w.from[2], 4, k) - h; K.stamp(ctx, ORE[w.k][0], X, Y, 26, 0.38); gem(ctx, X, Y, w.s * 0.86 * (2 - s), w.k, w.a)
+}
+function drawRover(ctx, g) {
+  const s = clamp(me.sq.x * 0.05, -0.2, 0.2), j = me.buzz * 1.3; ctx.save(); ctx.translate(me.x + rand(-j, j), me.y + rand(-j, j)); ctx.fillStyle = 'rgba(20,10,14,.4)'; ctx.beginPath(); ctx.ellipse(0, 8, 28, 20, 0, 0, TAU); ctx.fill(); ctx.rotate(me.a); ctx.scale(1 + s, 1 - s)
+  // drill
+  ctx.save(); ctx.translate(20 - me.buzz * 2, 0); ctx.fillStyle = '#aeb6c6'; ctx.beginPath(); ctx.moveTo(0, -17); ctx.quadraticCurveTo(16, -13, 27, 0); ctx.quadraticCurveTo(16, 13, 0, 17); ctx.fill(); ctx.save(); ctx.clip(); ctx.strokeStyle = '#6d7488'; ctx.lineWidth = 4; for (let i = -2; i < 5; i++) { const o = ((me.spin * 1.6 + i * 9) % 45) - 4; ctx.beginPath(); ctx.moveTo(o - 5, -20); ctx.quadraticCurveTo(o + 9, 0, o - 1, 20); ctx.stroke() } ctx.restore(); ctx.fillStyle = '#ffffff66'; ctx.beginPath(); ctx.ellipse(9, -7, 9, 2.2, 0.35, 0, TAU); ctx.fill(); ctx.restore()
+  const sp = (me.vx * Math.cos(me.a) + me.vy * Math.sin(me.a)); me.tr = (me.tr || 0) + sp * g.rdt
+  for (const q of [-23, 14]) { ctx.fillStyle = '#2f2530'; ctx.beginPath(); ctx.roundRect(-24, q, 42, 9, 4); ctx.fill(); ctx.fillStyle = '#5a4a58'; for (let i = 0; i < 6; i++) { const X = -22 + (((i * 7 - me.tr) % 42) + 42) % 42; if (X < 15) ctx.fillRect(X, q + 1, 2.5, 7) } }
+  ctx.fillStyle = '#d8632f'; ctx.beginPath(); ctx.roundRect(-24, -16, 45, 32, 11); ctx.fill(); ctx.fillStyle = '#f08a45'; ctx.beginPath(); ctx.roundRect(-22, -15, 40, 15, 8); ctx.fill(); ctx.fillStyle = '#5a3126'; ctx.beginPath(); ctx.roundRect(-21, -11, 9, 22, 3); ctx.fill()
+  ctx.fillStyle = '#3a2a30'; ctx.beginPath(); ctx.arc(0, 0, 12.5, 0, TAU); ctx.fill(); ctx.fillStyle = '#9fe0e0'; ctx.beginPath(); ctx.arc(0, 0, 10, 0, TAU); ctx.fill()
+  ctx.fillStyle = '#8d6a58'; ctx.beginPath(); ctx.arc(0, 0, 7.5, 0, TAU); ctx.fill(); ctx.fillStyle = '#f0b9a0'; ctx.beginPath(); ctx.ellipse(6, 0, 4, 3, 0, 0, TAU); ctx.fill(); ctx.fillStyle = '#231a1c'; ctx.beginPath(); ctx.arc(2.5, -3.6, 1.5, 0, TAU); ctx.arc(2.5, 3.6, 1.5, 0, TAU); ctx.fill(); ctx.fillStyle = '#ffffff80'; ctx.beginPath(); ctx.ellipse(-3, -6, 4, 1.8, 0.6, 0, TAU); ctx.fill()
+  for (const q of [-11, 11]) { ctx.fillStyle = '#fff1c4'; ctx.beginPath(); ctx.arc(18, q, 3.6, 0, TAU); ctx.fill() } ctx.restore(); for (const q of [-11, 11]) K.stamp(ctx, '#ffe2a0', me.x + Math.cos(me.a) * 20 - Math.sin(me.a) * q, me.y + Math.sin(me.a) * 20 + Math.cos(me.a) * q, 20, 0.6)
+}
+const HOUSE = { k: 'house', x: HOME.x - 4, y: HOME.y - 22, s: { x: 1 } }
+// the next part of home: a dashed plot with one dot per find it needs
+function drawPlots(ctx, g) {
+  if (Math.abs(HOME.x - me.x) > 1500 || Math.abs(HOME.y - me.y) > 1000) return
+  for (let i = built.length; i < PARTS.length && i <= Math.max(built.length, partOf(sent)); i++) {
+    const p = PARTS[i], n = p[0] - from(i), r = 24 + n * 2; ctx.fillStyle = 'rgba(30,20,14,.26)'; ctx.beginPath(); ctx.ellipse(HOME.x + p[2], HOME.y + p[3], r, r * 0.55, 0, 0, TAU); ctx.fill()
+    for (let k = 0; k < n; k++) { const [x, y] = dot(i, k), on = stock > from(i) + k; if (on) K.stamp(ctx, '#ffd98a', x, y, 13, 0.6); ctx.fillStyle = on ? '#ffe6a8' : 'rgba(255,240,214,.62)'; ctx.beginPath(); ctx.arc(x, y, on ? 5.4 : 3.8 + (stock === from(i) + k ? Math.sin(g.t * 4) * 0.8 : 0), 0, TAU); ctx.fill() }
+  }
+}
+function drawBuilding(ctx, g, b) {
+  const R = (x, y, w, h, r, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill() }, E = (x, y, a, b, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.ellipse(x, y, a, b, 0, 0, TAU); ctx.fill() }
+  {
+    // standing behind something tall: it turns see-through
+    const tall = { house: 100, mill: 90, tree: 96, shop: 66 }[b.k] || 0, hid = tall && me.y < b.y && me.y > b.y - tall && Math.abs(me.x - b.x) < 66; b.see = damp(b.see ?? 1, hid ? 0.45 : 1, 9, g.rdt)
+    const s = Math.max(0, b.s.x), z = b.k === 'house' ? 1 + clamp(silo.x * 0.02, -0.12, 0.12) : 1; ctx.save(); ctx.globalAlpha = b.see; ctx.translate(b.x, b.y); if (b.k !== 'pond' && b.k !== 'garden') E(4, 2, 34 * s, 11 * s, 'rgba(20,14,20,.32)'); ctx.scale(s * (2 - z), s * z)
+    if (b.k === 'house') { R(-46, -44, 92, 48, 8, '#e6cfa8'); R(-46, -14, 92, 18, [0, 0, 8, 8], '#cdb18a'); ctx.fillStyle = '#b5523c'; ctx.beginPath(); ctx.moveTo(-58, -40); ctx.quadraticCurveTo(-44, -88, 0, -96); ctx.quadraticCurveTo(44, -88, 58, -40); ctx.quadraticCurveTo(0, -30, -58, -40); ctx.fill(); ctx.fillStyle = '#d06a4c'; ctx.beginPath(); ctx.moveTo(-50, -44); ctx.quadraticCurveTo(-38, -84, 0, -92); ctx.quadraticCurveTo(-8, -66, -10, -39); ctx.quadraticCurveTo(-32, -39, -50, -44); ctx.fill(); R(-12, -28, 24, 32, [12, 12, 0, 0], '#5b3625'); R(-9, -25, 18, 29, [9, 9, 0, 0], '#4f8a7c'); for (const x of [-34, 20]) { R(x, -28, 15, 14, 3, '#5b3625'); R(x + 2, -26, 11, 10, 2, '#ffdf94'); K.stamp(ctx, '#ffb65c', x + 7, -21, 32, 0.6) } R(24, -92, 12, 26, 3, '#8a5a45'); for (let i = 0; i < 4; i++) { const t = (g.t * 0.24 + i / 4) % 1; ctx.fillStyle = `rgba(255,248,236,${0.4 * (1 - t) * Math.min(1, t * 6)})`; ctx.beginPath(); ctx.arc(30 + t * 28 + Math.sin(t * 6) * 5, -94 - t * 62, 5 + t * 12, 0, TAU); ctx.fill() } }
+    if (b.k === 'lamp') { R(-2.5, -58, 5, 60, 2, '#4a3730'); R(-9, -74, 18, 18, 5, '#4a3730'); R(-6, -71, 12, 12, 3, '#ffe6a4'); K.stamp(ctx, '#ffb65c', 0, -65, 92 + Math.sin(g.t * 5 + b.x) * 3, 0.55) }
+    if (b.k === 'garden') { R(-44, -26, 88, 56, 9, '#6b4430'); for (let y = 0; y < 3; y++) { R(-38, -20 + y * 17, 76, 10, 5, '#543426'); for (let x = 0; x < 6; x++) { const X = -32 + x * 13, Y = -16 + y * 17, w = Math.sin(g.t * 1.5 + x + y) * 1.5; E(X + w, Y - 6, 6, 6, (x + y) % 2 ? '#6fa050' : '#8ab85c'); if (y === 1) E(X + w, Y - 5, 3, 3, '#e8573f') } } }
+    if (b.k === 'shop') { R(-36, -40, 72, 44, 6, '#8d8f9c'); R(-40, -62, 80, 28, 7, '#5d6480'); R(-40, -62, 80, 12, 6, '#7480a4'); R(-16, -24, 32, 28, 3, '#3a3340'); R(-12, -10, 24, 12, 2, '#ff9a4a'); K.stamp(ctx, '#ff8a3a', 0, -6, 44, 0.55); ctx.save(); ctx.translate(26, -66); ctx.rotate(g.t); ctx.fillStyle = '#e8b04a'; for (let i = 0; i < 8; i++) { ctx.rotate(TAU / 8); ctx.fillRect(-2.5, -13, 5, 7) } ctx.beginPath(); ctx.arc(0, 0, 9, 0, TAU); ctx.fill(); ctx.fillStyle = '#5d6480'; ctx.beginPath(); ctx.arc(0, 0, 3.6, 0, TAU); ctx.fill(); ctx.restore() }
+    if (b.k === 'mill') { ctx.fillStyle = '#efe0c2'; ctx.beginPath(); ctx.moveTo(-20, 4); ctx.lineTo(-13, -76); ctx.lineTo(13, -76); ctx.lineTo(20, 4); ctx.fill(); ctx.fillStyle = '#b5523c'; ctx.beginPath(); ctx.arc(0, -76, 16, Math.PI, TAU); ctx.fill(); R(-6, -16, 12, 20, [6, 6, 0, 0], '#5b3625'); ctx.save(); ctx.translate(0, -74); ctx.rotate(g.t * 0.9); for (let i = 0; i < 4; i++) { ctx.rotate(TAU / 4); R(-1.5, -52, 3, 52, 1, '#6b4530'); R(1, -52, 12, 36, 2, '#fff4dd') } ctx.restore() }
+    if (b.k === 'tree') { R(-5, -40, 10, 44, 3, '#6b4530'); for (const [x, y, r, c] of [[0, -70, 30, '#4a7a42'], [-20, -56, 21, '#416d3c'], [21, -57, 22, '#467440'], [-7, -80, 17, '#7da552']]) E(x, y, r, r, c); for (const [x, y] of [[-14, -58], [10, -52], [18, -70], [-2, -76], [-24, -66]]) E(x, y, 4, 4, '#e8573f') }
+    if (b.k === 'pond') { E(0, 0, 58, 34, '#6b8a55'); E(0, 0, 50, 28, '#3f8fa4'); E(-6, -4, 36, 17, '#5cb0bd'); for (const [x, y] of [[-22, 6], [18, -8], [26, 9]]) E(x, y + Math.sin(g.t + x), 8, 5, '#7fb05c'); E(18, -11 + Math.sin(g.t + 18), 3, 3, '#ffb0c0') }
+    ctx.restore()
+  }
+}
+K.start({
+  id: '06-mole-train', title: 'Mole Train', line: 'Drill through the dark. Everything you find rolls along behind you.', gl: true, maxDpr: 1.5, glScale: 0.8,
+  keys: [['Hold the mouse', 'drive and drill'], ['W A S D', 'or drive with keys'], ['Drive home', 'unload and build']],
+  feel: [{ key: 'power', label: 'Drill strength', min: 0.4, max: 3, value: 1 }, { key: 'size', label: 'Drill width', min: 0.8, max: 1.9, value: 1 }, { key: 'shake', label: 'Shake', min: 0, max: 3, value: 1 }],
+  init, update, render,
+  async bot(b, g) {
+    const go = async (x, y, n = 160, stop = 60) => { b.down(); for (let i = 0; i < n; i++) { const a = Math.atan2(y - me.y, x - me.x), l = K.dist(x, y, me.x, me.y); g.p.x = ((me.x + Math.cos(a) * Math.min(l, 190)) - cam.x) * zoom; g.p.y = ((me.y + Math.sin(a) * Math.min(l, 190)) - cam.y) * zoom; if (l < stop) break; await b.wait(30) } b.up() }
+    await b.wait(200); for (let k = 0; k < 9 && train.length < 9; k++) { const o = ores.filter((q) => !q.on).sort((a, q) => K.dist(a.x, a.y, me.x, me.y) - K.dist(q.x, q.y, me.x, me.y))[0]; if (!o) break; await go(o.x, o.y, 90, 26) } await go(HOME.x + 90, HOME.y + 80, 420); await b.wait(1700)
+  },
+})
+</script></body></html>

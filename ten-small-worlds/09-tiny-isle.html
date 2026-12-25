@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Tiny Isle · Ten small worlds</title><meta name="description" content="Place a block and it works out what kind of house it is."><meta name="theme-color" content="#15110f"><link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="kit.css"></head><body>
+<script src="vendor/three.min.js"></script><script src="kit.js"></script>
+<script>
+'use strict'
+const { clamp, lerp, damp, rand, randi, TAU, audio: A } = K
+// the mix: a real 3D block world seen from one fixed angle, so every piece is as simple as a 2D tile
+const N = 17, TOP = 9, SEA = -0.66, land = new Int8Array(N * N), house = new Map()       // land: -1 sea floor, 0 beach, 1.. ground
+const key = (x, y, z) => x + ',' + y + ',' + z, has = (x, y, z) => house.has(key(x, y, z))
+const S = [[0, 1], [1, 0], [0, -1], [-1, 0]]                                              // the four sides, turning
+const bits = [], birds = [], trees = [], wave = [], pops = []
+let stack = [], R, scene, cam, sun, hemi, sea, isle, mat, glow, ghost, ghostSea, halo, bitMesh, dummy, landMesh, boat, boatR = 11, hum, hover = null, hoverF = -1, colour = 0, day = 0.36, ringN = 0
+let turn = Math.PI / 4, turnTo = turn, zoomT = 11.2, zoomV = 11.2; const look = { x: 0, z: 0, tx: 0, tz: 0 }
+const WALL = ['#f4e4c4', '#eda27c', '#8fbdb5', '#efc66a', '#d391a6', '#a5bb8c'], ROOF = ['#cf5a43', '#5c76a8', '#4f8f7c', '#b34a42', '#6a5c8c', '#86704a'], swatch = WALL.map(() => new K.Spring(0, 420, 16))
+const inside = (x, z) => x >= 0 && z >= 0 && x < N && z < N, L = (x, z) => (inside(x, z) ? land[z * N + x] : -1), P0 = (x) => x - (N - 1) / 2
+
+// ── a tiny builder: coloured boxes and roof tiles packed into one mesh per block ──
+class Pack {
+  constructor() { this.p = []; this.n = []; this.c = []; this.e = [] }
+  // sh: one brightness per corner (soft shade where things meet), em: 0..0.9 warm light falling on it, 1 and up a lit window
+  tri(a, b, c, col, em = 0, sh, ems) {
+    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2]; let x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx; const l = Math.hypot(x, y, z); if (l < 1e-7) return; x /= l; y /= l; z /= l
+    this.p.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]); for (let i = 0; i < 3; i++) { const s = sh ? sh[i] : 1; this.n.push(x, y, z); this.c.push(col[0] * s, col[1] * s, col[2] * s); this.e.push(ems ? ems[i] : em) }
+  }
+  quad(a, b, c, d, col, em = 0, sh) { this.tri(a, b, c, col, em, sh); this.tri(a, c, d, col, em, sh && [sh[0], sh[2], sh[3]]) }
+  box(x, y, z, w, h, d, hex, em = 0, low = 1) {
+    const c = lin(hex), X = x + w, Y = y + h, Z = z + d, s = low === 1 ? undefined : [low, low, 1, 1]
+    this.quad([x, y, Z], [X, y, Z], [X, Y, Z], [x, Y, Z], c, em, s); this.quad([X, y, z], [x, y, z], [x, Y, z], [X, Y, z], c, em, s); this.quad([X, y, Z], [X, y, z], [X, Y, z], [X, Y, Z], c, em, s); this.quad([x, y, z], [x, y, Z], [x, Y, Z], [x, Y, z], c, em, s)
+    this.quad([x, Y, Z], [X, Y, Z], [X, Y, z], [x, Y, z], c, em); this.quad([x, y, z], [X, y, z], [X, y, Z], [x, y, Z], c, em)
+  }
+  geo() { const g = new THREE.BufferGeometry(), f = (n, a, s) => g.setAttribute(n, new THREE.Float32BufferAttribute(a, s)); f('position', this.p, 3); f('normal', this.n, 3); f('color', this.c, 3); f('lamp', this.e, 1); return g }
+}
+const memo = {}, lin = (hex) => memo[hex] || (memo[hex] = new THREE.Color(hex).toArray()), tint = (hex, f) => { const c = K.rgb(hex), q = f < 0 ? K.mixc(c, [40, 26, 44], -f) : K.mixc(c, [255, 250, 235], f); return '#' + q.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('') }
+
+// ── the sea: distance to the shore in a small texture, everything else in the shader ──
+const RES = 6, MARG = 6, SW = (N + MARG * 2) * RES, shoreC = K.canvas(SW, SW), shoreK = shoreC.getContext('2d', { willReadFrequently: true }), shoreI = shoreK.createImageData(SW, SW), sdx = new Int16Array(SW * SW), sdy = new Int16Array(SW * SW)
+let shoreT
+function shore() {
+  for (let j = 0, i = 0; j < SW; j++) for (let k = 0; k < SW; k++, i++) { const v = L(Math.floor(k / RES) - MARG, Math.floor(j / RES) - MARG) >= 0 ? 0 : 999; sdx[i] = v; sdy[i] = v }
+  const t = (i, o, ax, ay) => { const x = sdx[o] + ax, y = sdy[o] + ay; if (x * x + y * y < sdx[i] * sdx[i] + sdy[i] * sdy[i]) { sdx[i] = x; sdy[i] = y } }
+  for (let j = 1; j < SW - 1; j++) { let i = j * SW + 1; for (let k = 1; k < SW - 1; k++, i++) { t(i, i - 1, 1, 0); t(i, i - SW, 0, 1); t(i, i - SW - 1, 1, 1); t(i, i - SW + 1, -1, 1) } for (let k = SW - 2; k > 0; k--) { i = j * SW + k; t(i, i + 1, -1, 0) } }
+  for (let j = SW - 2; j > 0; j--) { let i = j * SW + SW - 2; for (let k = SW - 2; k > 0; k--, i--) { t(i, i + 1, -1, 0); t(i, i + SW, 0, -1); t(i, i + SW + 1, -1, -1); t(i, i + SW - 1, 1, -1) } for (let k = 1; k < SW - 1; k++) { i = j * SW + k; t(i, i - 1, 1, 0) } }
+  const d = shoreI.data; for (let j = 0, i = 0; j < SW; j++) for (let k = 0; k < SW; k++, i++) { const e = j === 0 || k === 0 || j === SW - 1 || k === SW - 1; d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = e ? 255 : Math.min(255, Math.hypot(sdx[i], sdy[i]) / (RES * 5) * 255); d[i * 4 + 3] = 255 }
+  shoreK.putImageData(shoreI, 0, 0); shoreT.needsUpdate = true
+}
+const SEAF = K.GLSL + `uniform float t;uniform vec3 sunC;uniform vec2 sunD;uniform sampler2D sh;uniform vec4 rp[6];varying vec2 w;
+float far(vec2 p){vec2 u=(p+${(N / 2 + MARG).toFixed(1)})/${(N + MARG * 2).toFixed(1)};return texture2D(sh,vec2(u.x,1.-u.y)).r*5.;}
+void main(){
+ float d=far(w),n=vn(w*.55+vec2(t*.07,-t*.05)),r=length(w);
+ vec3 c=mix(vec3(.17,.52,.64),vec3(.11,.38,.54),smoothstep(8.,24.,r+n*5.));
+ c=mix(c,vec3(.27,.68,.71),smoothstep(3.3+n*1.6,.9,d)*.85);c=mix(c,vec3(.56,.86,.79),smoothstep(1.15+n*.4,.0,d)*.8);
+ c+=(n-.5)*.035;
+ float a=vn(w*1.25+vec2(t*.22,t*.1)),b=vn(w*1.55+vec2(-t*.17,t*.2)+9.);
+ float web=smoothstep(.05,.0,abs(a-b))*smoothstep(.35,.7,vn(w*.42+vec2(t*.05,3.)));c+=web*mix(.05,.11,smoothstep(3.,.4,d));
+ float wob=(vn(w*1.8+t*.25)-.5)*.5,ph=d*.95+t*.17+wob*.55,ring=smoothstep(.075,.03,abs(fract(ph)-.5))*smoothstep(2.1,.5,d)*smoothstep(.12,.4,d)*smoothstep(.3,.55,vn(w*.9+vec2(-t*.1,7.)));
+ float edge=smoothstep(.05,.0,d-.10-.055*sin(t*1.25+n*9.)-wob*.12);
+ for(int i=0;i<6;i++){float g=rp[i].z;float q=abs(length(w-rp[i].xy)-g*2.6-.35);ring+=rp[i].w*smoothstep(.13,.0,q)*exp(-g*1.9)*smoothstep(0.,.05,d);}
+ float sd=smoothstep(.34,.0,far(w+sunD*.62))*smoothstep(0.,.03,d);c*=1.-sd*.26;
+ c=mix(c,vec3(.97,1.,.97),clamp(edge*.85+ring*.62,0.,1.));
+ gl_FragColor=vec4(c*sunC,1.);}`
+
+function init(g) {
+  R = new THREE.WebGLRenderer({ canvas: g.glc, antialias: true, powerPreference: 'high-performance' }); R.shadowMap.enabled = true; R.toneMapping = THREE.NoToneMapping; R.setClearColor('#1d6280')
+  scene = new THREE.Scene(); cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 140); sun = new THREE.DirectionalLight('#ffe2b8', 3); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); const q = sun.shadow.camera; q.left = q.bottom = -14; q.right = q.top = 14; q.near = 1; q.far = 70; sun.shadow.bias = -0.0006; sun.shadow.normalBias = 0.03; sun.shadow.radius = 2.2; scene.add(sun, sun.target); hemi = new THREE.HemisphereLight('#cfe6ff', '#b89a7a', 1.5); scene.add(hemi)
+  // one material for everything: painted corners, plus lamps that come on one window at a time
+  glow = { value: 0 }; mat = new THREE.MeshLambertMaterial({ vertexColors: true }); mat.onBeforeCompile = (s) => {
+    s.uniforms.lampOn = glow; s.vertexShader = 'attribute float lamp;varying float vLamp;\n' + s.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nvLamp=lamp;')
+    s.fragmentShader = 'uniform float lampOn;varying float vLamp;\n' + s.fragmentShader.replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\nif(vLamp>=.99){float k=smoothstep(vLamp-1.,vLamp-.86,lampOn*1.05);totalEmissiveRadiance+=vec3(1.,.5,.13)*k;diffuseColor.rgb*=1.-k*.75;}else totalEmissiveRadiance+=diffuseColor.rgb*vec3(1.,.55,.2)*vLamp*lampOn;') }
+  isle = new THREE.Group(); scene.add(isle)
+  shoreT = new THREE.CanvasTexture(shoreC)
+  const U = { t: { value: 0 }, sh: { value: shoreT }, sunC: { value: new THREE.Color('#fff') }, sunD: { value: new THREE.Vector2(0, 0) }, rp: { value: Array.from({ length: 6 }, () => new THREE.Vector4(0, 0, 9, 0)) } }
+  sea = new THREE.Mesh(new THREE.PlaneGeometry(170, 170), new THREE.ShaderMaterial({ uniforms: U, vertexShader: 'varying vec2 w;void main(){w=(modelMatrix*vec4(position,1.)).xz;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}', fragmentShader: SEAF })); sea.rotation.x = -Math.PI / 2; sea.position.y = SEA; scene.add(sea)
+  bitMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshLambertMaterial(), 420); bitMesh.castShadow = true; bitMesh.frustumCulled = false; dummy = new THREE.Object3D(); for (let i = 0; i < 420; i++) bitMesh.setColorAt(i, new THREE.Color('#fff')); scene.add(bitMesh)
+  // where the next block goes: a light frame you can look through
+  const frame = (h) => { const b = new Pack(), a = 0.505, t = 0.034, y = h / 2; for (const sy of [-y, y - t]) for (const s of [-a, a - t]) { b.box(-a, sy, s, a * 2, t, t, '#ffffff'); b.box(s, sy, -a, t, t, a * 2, '#ffffff') } for (const p of [-a, a - t]) for (const q of [-a, a - t]) b.box(p, -y, q, t, h, t, '#ffffff'); const G = new THREE.Group(); G.add(new THREE.Mesh(b.geo(), new THREE.MeshBasicMaterial({ color: '#fff6da', transparent: true, opacity: 0.85 })), new THREE.Mesh(new THREE.BoxGeometry(1, h * 0.99, 1), new THREE.MeshBasicMaterial({ color: '#fff6da', transparent: true, opacity: 0.2, depthWrite: false }))); G.visible = false; scene.add(G); return G }
+  ghost = frame(1); ghostSea = frame(0.22)
+  halo = new THREE.Points(new THREE.BufferGeometry(), new THREE.ShaderMaterial({ transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, uniforms: { px: { value: 60 }, on: glow }, vertexShader: 'attribute float th;uniform float px,on;varying float k;void main(){k=smoothstep(th-1.,th-.86,on*1.05);gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);gl_Position.z-=.012;gl_PointSize=px;}', fragmentShader: 'varying float k;void main(){float r=length(gl_PointCoord-.5)*2.;gl_FragColor=vec4(vec3(1.,.58,.22)*pow(max(0.,1.-r),2.)*.38*k,1.);}' })); halo.frustumCulled = false; scene.add(halo)
+  K.seedNoise(19); const c = (N - 1) / 2, rnd = K.seeded(4)
+  for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) { const d = Math.hypot(x - c, z - c) / c, n = K.fbm(x * 0.24, z * 0.24, 2); land[z * N + x] = d + n * 0.7 < 0.62 ? 1 : d + n * 0.55 < 0.86 ? 0 : -1; if (Math.hypot(x - 5, z - 5) < 2.3 + n * 2) land[z * N + x] = 2; if (Math.hypot(x - 4.6, z - 4.8) < 1.2) land[z * N + x] = 3 }
+  for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) if (L(x, z) >= 1 && rnd() < 0.22 && !(x > 6 && x < 12 && z > 6 && z < 12)) trees.push({ x, z, a: rnd() * 0.4 - 0.2, b: rnd() * 0.4 - 0.2, s: 0.8 + rnd() * 0.45, k: rnd() < 0.55 ? 0 : 1, m: null, y: L(x, z) })
+  for (const [x, z, h, col] of [[8, 9, 2, 0], [9, 9, 1, 1], [8, 10, 1, 2]]) for (let y = 0; y < h; y++) house.set(key(x, L(x, z) + y, z), { x, y: L(x, z) + y, z, c: col, s: null })
+  { const b = new Pack(); b.box(-0.42, 0, -0.17, 0.84, 0.16, 0.34, '#b0613f'); b.box(-0.52, 0.05, -0.09, 0.1, 0.12, 0.18, '#b0613f'); b.box(0.42, 0.05, -0.09, 0.1, 0.12, 0.18, '#b0613f'); b.box(-0.34, 0.13, -0.12, 0.68, 0.05, 0.24, '#e9d3a8'); b.box(-0.02, 0.12, -0.02, 0.04, 0.85, 0.04, '#6b4530'); const w = lin('#fff8ea'); for (const f of [0, 1]) { const T = (a, b2, c2) => (f ? b.tri(b2, a, c2, w) : b.tri(a, b2, c2, w)); T([0.05, 0.28, 0.01 - f * 0.02], [0.44, 0.28, 0.01 - f * 0.02], [0.05, 0.94, 0.01 - f * 0.02]); T([-0.36, 0.28, 0.01 - f * 0.02], [-0.05, 0.28, 0.01 - f * 0.02], [-0.05, 0.8, 0.01 - f * 0.02]) } boat = new THREE.Mesh(b.geo(), mat); boat.castShadow = true; scene.add(boat) }
+  const gull = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }); birds.mat = gull; for (let i = 0; i < 4; i++) { const b = new Pack(); b.box(-0.025, 0, -0.1, 0.05, 0.045, 0.2, '#ffffff'); b.quad([0, 0.03, -0.05], [0, 0.03, 0.06], [0.26, 0.09, 0.02], [0.26, 0.09, -0.03], lin('#fbf6ea')); b.quad([0, 0.03, 0.06], [0, 0.03, -0.05], [-0.26, 0.09, -0.03], [-0.26, 0.09, 0.02], lin('#fbf6ea')); const m = new THREE.Mesh(b.geo(), gull); m.castShadow = true; scene.add(m); birds.push({ m, a: i * 0.35 + rand(0.2), r: 11 + rand(2.5), h: 4.6 + rand(1.4), f: rand(TAU) }) }
+  buildLand(); shore(); for (const h of house.values()) buildCell(h); town(); hum = A.loop({ type: 'lowpass', q: 0.4, f: 420 }); resize(g); aim(g)
+}
+
+function buildLand() {
+  const b = new Pack()
+  const solid = (x, y, z) => L(x, z) > y || has(x, y, z)
+  for (let z = 0; z < N; z++) for (let x = 0; x < N; x++) {
+    const h = L(x, z); if (h < 0) continue; const X = P0(x), Z = P0(z), r = K.seeded(x * 31 + z * 977), t = (r() - 0.5) * 0.09 + K.noise(x * 0.31, z * 0.31) * 0.16, y = h - 0.5, low = S.map(([a, d]) => L(x + a, z + d) < h), covered = has(x, h, z), o = h ? 0.03 : 0
+    const top = lin(h ? tint(h > 2 ? '#a9bd66' : h > 1 ? '#97bb5c' : '#88b556', t) : tint('#f0d9a2', t * 0.8)), lip = lin(h ? tint('#6f9c48', t) : tint('#e2c68c', t))
+    // the top: a fan around the middle, darker where something stands next to it, warmer where a window looks at it
+    const P = [], sh = [], em = []; for (const [sx, sz] of [[-1, 1], [1, 1], [1, -1], [-1, -1]]) {
+      const ex = low[sx > 0 ? 1 : 3] ? o : 0, ez = low[sz > 0 ? 0 : 2] ? o : 0, n = solid(x + sx, h, z) + solid(x, h, z + sz) + solid(x + sx, h, z + sz) * 0.7; P.push([X + sx * (0.5 + ex), y, Z + sz * (0.5 + ez)]); sh.push(1 - Math.min(2, n) * 0.17)
+      em.push(has(x + sx, h, z) || has(x, h, z + sz) ? 0.5 : has(x + sx, h, z + sz) ? 0.32 : 0) }
+    const mid = [X, y, Z], ms = covered ? 0.8 : 1 - (4 - sh.reduce((a, v) => a + v, 0)) * 0.1, me = em.reduce((a, v) => a + v, 0) / 6; for (let i = 0; i < 4; i++) { const j = (i + 1) % 4; b.tri(mid, P[i], P[j], top, 0, [ms, sh[i], sh[j]], [me, em[i], em[j]]) }
+    // the sides, only where one can see them: a ragged lip of grass, then layers of soil
+    S.forEach(([a, d], i) => { if (!low[i]) return; const nh = L(x + a, z + d), bot = nh < 0 ? -1.3 : nh - 0.5, side = (u0, u1, y0, y1, out, col, s0 = 1, s1 = 1, out0 = out) => { const q = (u, yy, oo) => [X + a * (0.5 + oo) + d * u, yy, Z + d * (0.5 + oo) - a * u]; b.quad(q(u0, y0, out0), q(u1, y0, out0), q(u1, y1, out), q(u0, y1, out), col, 0, [s0, s0, s1, s1]) }
+      if (!h) { side(-0.5, 0.5, -0.82, y, 0, lin(tint('#e6cc94', t)), 0.92, 1, 0.34); return }
+      for (let l = h; l > Math.max(nh, -1); l--) { const y1 = l - 0.5, y0 = Math.max(bot, l - 1.5), s = l === h ? 0 : 1; if (y1 <= y0) continue; side(-0.5, 0.5, y0, y1, 0, lin(tint(l % 2 ? '#b57a52' : '#a96e49', t)), l - 1 === Math.max(nh, 0) || nh < 0 ? 0.74 : 0.9, 1); if (s) side(-0.5, 0.5, y1 - 0.05, y1 + 0.03, 0.008, lin(tint('#8f5d41', t))); if (r() < 0.6) { const u = r() * 0.7 - 0.35, v = y0 + 0.2 + r() * 0.4; side(u, u + 0.1 + r() * 0.08, v, v + 0.07 + r() * 0.05, 0.012, lin('#cfa078'), 0.92) } }
+      for (let k = 0; k < 4; k++) side(-0.5 - (k === 0) * o + k * 0.25, -0.25 + (k === 3) * o + k * 0.25, y - 0.13 - r() * 0.13, y, o, lip, 0.86) })
+    // sand runs out under the water at the corners too
+    if (!h) for (let i = 0; i < 4; i++) { const p = S[i], q = S[(i + 1) % 4]; if (low[i] && low[(i + 1) % 4]) { const cx = X + (p[0] + q[0]) * 0.5, cz = Z + (p[1] + q[1]) * 0.5, col = lin(tint('#e6cc94', t)), A1 = [cx + p[0] * 0.34, -0.82, cz + p[1] * 0.34], B1 = [cx + q[0] * 0.34, -0.82, cz + q[1] * 0.34], M = [cx + (p[0] + q[0]) * 0.26, -0.82, cz + (p[1] + q[1]) * 0.26]; b.tri([cx, y, cz], A1, M, col, 0, [1, 0.92, 0.92]); b.tri([cx, y, cz], M, B1, col, 0, [1, 0.92, 0.92]) } }
+    if (covered) continue
+    for (let i = 0; i < 4; i++) { const px = X - 0.4 + r() * 0.75, pz = Z - 0.4 + r() * 0.75, f = r(), v = r(); if (h) { if (f < 0.42) { const q = tint(h > 2 ? '#97ad58' : '#79a84b', v * 0.18); b.box(px, y, pz, 0.035, 0.07 + v * 0.06, 0.035, q); b.box(px + 0.05, y, pz + 0.03, 0.035, 0.05 + v * 0.04, 0.035, q) } else if (f < 0.54) { b.box(px, y, pz, 0.03, 0.12, 0.03, '#79a84b'); b.box(px - 0.03, y + 0.11, pz - 0.03, 0.09, 0.06, 0.09, ['#ffd45e', '#ff9db0', '#fff6ea', '#c49bff'][(v * 4) | 0]) } else if (f < 0.57) b.box(px, y, pz, 0.16, 0.09, 0.13, '#b9b2a6') } else if (f < 0.09) b.box(px, y, pz, 0.12, 0.06, 0.09, '#d8c3a0'); else if (f < 0.13) b.box(px, y, pz, 0.07, 0.035, 0.07, '#f7b7a3') }
+  }
+  if (landMesh) { isle.remove(landMesh); landMesh.geometry.dispose() } landMesh = new THREE.Mesh(b.geo(), mat); landMesh.castShadow = landMesh.receiveShadow = true; isle.add(landMesh)
+  for (let i = trees.length - 1; i >= 0; i--) { const t = trees[i]; if (L(t.x, t.z) < 1 || has(t.x, L(t.x, t.z), t.z)) { fell(t); continue } if (!t.m) plant(t) }
+}
+function plant(t) {
+  const q = new Pack(); q.box(-0.05, -0.04, -0.05, 0.1, 0.44, 0.1, '#80573c')
+  if (t.k) for (const [y, w] of [[0.26, 0.66], [0.52, 0.5], [0.76, 0.32]]) { const c = lin(tint('#4f9164', y * 0.3)), s = w / 2, a = y + 0.38, C = [[-s, s], [s, s], [s, -s], [-s, -s]]; for (let i = 0; i < 4; i++) { const u = C[i], v = C[(i + 1) % 4]; q.tri([u[0], y, u[1]], [v[0], y, v[1]], [0, a, 0], c, 0, [0.8, 0.8, 1.08]) } q.quad([-s, y, -s], [s, y, -s], [s, y, s], [-s, y, s], c) }
+  else { q.box(-0.27, 0.34, -0.27, 0.54, 0.4, 0.54, '#6fa34c', 0, 0.8); q.box(-0.19, 0.74, -0.19, 0.38, 0.15, 0.38, '#8bb95a', 0, 0.92); q.box(0.17, 0.42, -0.1, 0.2, 0.22, 0.24, '#7fb052', 0, 0.85) }
+  t.m = new THREE.Mesh(q.geo(), mat); t.m.castShadow = t.m.receiveShadow = true; t.sp = new K.Spring(1, 240, 9); t.y = L(t.x, t.z); isle.add(t.m)
+}
+function fell(t) { const i = trees.indexOf(t); if (i < 0) return; trees.splice(i, 1); if (t.m) { isle.remove(t.m); t.m.geometry.dispose(); burst(P0(t.x) + t.a, t.y + 0.1, P0(t.z) + t.b, t.k ? '#4f9164' : '#6fa34c', 14) } }
+
+// ── what a block looks like depends only on its neighbours: roof, door, arch, garden, chimney ──
+// 0 nothing there, 1 a roof at this height, 2 something taller, 3 a flat garden between houses
+const garden = (x, y, z) => { let n = 0, tall = 0; for (const [a, d] of S) if (has(x + a, y, z + d)) { n++; if (has(x + a, y + 1, z + d)) tall++ } return n === 4 || tall > 1 }
+const kindAt = (x, y, z) => (!has(x, y, z) ? 0 : has(x, y + 1, z) ? 2 : garden(x, y, z) ? 3 : 1)
+const footing = (x, y, z) => { let q = y - 1; const g = L(x, z); while (q >= Math.max(g, 0) && !has(x, q, z)) q--; return q >= Math.max(g, 0) ? q + 0.5 : g < 0 ? -1.4 : g - 0.5 }
+const RH = 0.5, RY = 0.46, EV = 0.57, PK = 1.88
+function sigOf(c) { const { x, y, z } = c; let s = c.c + '|'; for (let a = -1; a < 2; a++) for (let d = -1; d < 2; d++) if (a || d) s += kindAt(x + a, y, z + d); s += has(x, y + 1, z) ? 'u' : garden(x, y, z) ? 'g' : 'r'; for (const [a, d] of S) s += (has(x + a, y - 1, z + d) ? 1 : 0) + ':' + clamp(L(x + a, z + d) - y, -2, 1); return s + footing(x, y, z) }
+
+function buildCell(c) {
+  const { x, y, z } = c, g = L(x, z), up = has(x, y + 1, z), foot = footing(x, y, z), floating = foot < y - 0.6, ground = y === g, w = WALL[c.c], b = new Pack(), I = 0.03
+  const side = S.map(([a, d]) => has(x + a, y, z + d)), under = S.map(([a, d]) => has(x + a, y - 1, z + d)), rs = (i) => K.seeded(x * 73 + y * 179 + z * 283 + i * 7919), r = rs(9); c.sig = sigOf(c); c.lights = []
+  const at = (d, px, py, pz, w2, h2, d2, col, em) => { let X = px, Z = pz, W = w2, D = d2; if (d === 1) { X = pz; Z = -px - w2; W = d2; D = w2 } else if (d === 2) { X = -px - w2; Z = -pz - d2 } else if (d === 3) { X = -pz - d2; Z = px; W = d2; D = w2 } b.box(X, py, Z, W, h2, D, col, em) }
+  const lamp = (i, px, py, th) => { const [a, d] = S[i]; c.lights.push([P0(x) + a * 0.6 + d * px, y + py, P0(z) + d * 0.6 - a * px, th]) }
+  const pane = (i, px, py, ww, hh, th) => { at(i, px - 0.035, py - 0.04, 0.455, ww + 0.07, hh + 0.08, 0.035, '#fff8e8'); at(i, px, py, 0.47, ww, hh, 0.028, '#7ea6b4', th); at(i, px + ww / 2 - 0.012, py, 0.475, 0.024, hh, 0.034, '#fff8e8'); at(i, px, py + hh * 0.52, 0.475, ww, 0.024, 0.034, '#fff8e8'); lamp(i, px + ww / 2, py + hh / 2, th) }
+  // standing on air: legs down to whatever is below, with an arch between them
+  if (floating) {
+    const len = y - 0.5 - foot; for (let i = 0; i < 4; i++) { const j = (i + 1) % 4; if (under[i] || under[j]) continue; const sx = S[i][0] + S[j][0], sz = S[i][1] + S[j][1]; b.box(sx * 0.41 - 0.07, -0.5 - len, sz * 0.41 - 0.07, 0.14, len, 0.14, '#dccdb0', 0, 0.8); b.box(sx * 0.41 - 0.09, -0.5 - len, sz * 0.41 - 0.09, 0.18, 0.1, 0.18, '#b9ab94') }
+    for (let i = 0; i < 4; i++) { if (under[i] || side[i]) continue; const M = 10, lo = (u) => -0.56 - 0.32 * (1 - Math.sqrt(Math.max(0, 1 - Math.pow(u / 0.47, 2)))), [a, d] = S[i], q = (u, yy, o) => [a * o + d * u, yy, d * o - a * u], col = lin('#e4d6ba'), un = lin('#a8977f'); for (let k = 0; k < M; k++) { const u0 = -0.47 + 0.94 * k / M, u1 = u0 + 0.94 / M; b.quad(q(u0, lo(u0), 0.47), q(u1, lo(u1), 0.47), q(u1, -0.5, 0.47), q(u0, -0.5, 0.47), col); b.quad(q(u1, lo(u1), 0.38), q(u0, lo(u0), 0.38), q(u0, -0.5, 0.38), q(u1, -0.5, 0.38), un); b.quad(q(u0, lo(u0), 0.38), q(u1, lo(u1), 0.38), q(u1, lo(u1), 0.47), q(u0, lo(u0), 0.47), un) } }
+  }
+  { const e = side.map((s) => (s ? 0.5 : 0.5 - I)); b.box(-e[3], -0.5, -e[2], e[1] + e[3], 1, e[0] + e[2], w, 0, ground ? 0.84 : 0.93); const f = side.map((s) => (s ? 0.5 : 0.505)); b.box(-f[3], -0.5, -f[2], f[1] + f[3], ground ? 0.1 : 0.06, f[0] + f[2], ground ? '#a9a19a' : tint(w, 0.35)) }
+  let doorAt = -1; if (ground) { const can = [1, 0, 3, 2].filter((i) => !side[i] && L(x + S[i][0], z + S[i][1]) === g); if (can.length) doorAt = can[r() < 0.7 ? 0 : (r() * can.length) | 0] }
+  for (let i = 0; i < 4; i++) {
+    const [a, d] = S[i], q = rs(i); if (side[i] || L(x + a, z + d) > y) continue; const v = q(), th = 1 + q() * 0.55
+    if (i === doorAt) { const dc = tint(ROOF[c.c], -0.05); at(i, -0.2, -0.42, 0.455, 0.4, 0.68, 0.03, '#fff8e8'); at(i, -0.15, -0.42, 0.47, 0.3, 0.6, 0.035, dc); at(i, -0.07, -0.04, 0.48, 0.14, 0.14, 0.03, '#7ea6b4', th); at(i, 0.08, -0.16, 0.5, 0.035, 0.035, 0.03, '#ffd98a'); at(i, -0.24, -0.5, 0.47, 0.48, 0.07, 0.2, '#c4bbb0'); at(i, -0.27, 0.27, 0.46, 0.54, 0.05, 0.2, ROOF[c.c]); at(i, 0.27, 0.02, 0.47, 0.08, 0.12, 0.08, '#ffe3a0', 1); lamp(i, 0.31, 0.08, 1) }
+    else if (under[i] && !has(x + a, y, z + d)) pane(i, -0.09, 0.14, 0.18, 0.2, th)                                    // a roof leans on this wall: only a small window above it
+    else { const two = v < 0.42; for (const px of two ? [-0.32, 0.1] : [-0.14]) { const ww = two ? 0.22 : 0.28; pane(i, px, -0.08, ww, 0.34, th); if (q() < 0.5) { at(i, px - 0.04, -0.22, 0.46, ww + 0.08, 0.09, 0.13, '#b06c45'); for (let k = 0; k < 3; k++) at(i, px + k * ww / 3, -0.14, 0.48, 0.07, 0.05 + q() * 0.05, 0.07, ['#ff9db0', '#ffd45e', '#8ab85c', '#ff8a6a'][(q() * 4) | 0]) } } }
+  }
+  c.smoke = null; c.roof = null
+  if (!up && garden(x, y, z)) {
+    c.roof = { flat: 0.1 }; b.box(-0.5, 0.5, -0.5, 1, 0.05, 1, '#dcbd8e'); for (let k = 0; k < 4; k++) b.box(-0.5 + k * 0.25, 0.545, -0.5, 0.015, 0.008, 1, '#b8956a'); for (let i = 0; i < 4; i++) if (!side[i]) { at(i, -0.5, 0.55, 0.43, 1, 0.16, 0.06, '#fff8e8'); at(i, -0.5, 0.7, 0.415, 1, 0.035, 0.09, tint(w, 0.2)) }
+    b.box(-0.32, 0.55, -0.32, 0.3, 0.14, 0.3, '#b06c45'); b.box(-0.29, 0.67, -0.29, 0.24, 0.2, 0.24, '#7fb052', 0, 0.8); b.box(0.12, 0.55, 0.08, 0.18, 0.12, 0.18, '#cf7650'); b.box(0.15, 0.66, 0.11, 0.12, 0.13, 0.12, ['#ff9db0', '#ffd45e', '#c49bff'][(r() * 3) | 0]); b.box(-0.28, 0.55, 0.16, 0.26, 0.09, 0.12, '#a56a43')
+  } else if (!up) roof(b, c, side, r, w, at, lamp)
+  if (c.m) { isle.remove(c.m); c.m.geometry.dispose() } c.m = new THREE.Mesh(b.geo(), mat); c.m.castShadow = c.m.receiveShadow = true; isle.add(c.m); if (!c.s) { c.s = new K.Spring(1, 340, 12.5); c.hop = new K.Spring(0, 260, 13) }
+}
+// one roof for the whole house: every tile only asks "how far am I from the outside", so ridges, hips and valleys always meet
+function roof(b, c, side, r, w, at, lamp) {
+  const { x, y, z } = c, on = (a, d) => { const k = kindAt(x + a, y, z + d); return k === 1 || k === 2 }, con = S.map(([a, d]) => on(a, d)), n = con.filter(Boolean).length
+  const m = con.map((v) => (v ? RH : 0)); if (n === 0) { const ax = K.seeded(x * 5 + z * 11 + y)() < 0.5 ? 0 : 1; m[ax] = m[ax + 2] = RH } if (n === 1) m[(con.indexOf(true) + 2) % 4] = RH
+  const C = {}; for (const sx of [-1, 1]) for (const sz of [-1, 1]) { const a = con[sx > 0 ? 1 : 3], d = con[sz > 0 ? 0 : 2], q = on(sx, sz), all = a && d && q; let ex = 0.5, ez = 0.5; if (!a && !d) ex = ez = EV; else if (a && !d) { ez = EV; if (q) ex = 1 - EV } else if (!a && d) { ex = EV; if (q) ez = 1 - EV } else if (!q) ex = ez = EV; C[sx + ',' + sz] = { h: all ? RH * PK : 0, p: [sx * ex, sz * ez], all } }
+  for (let i = 0; i < 4; i++) { const [a, d] = S[i], u = a ? [C[a + ',1'], C[a + ',-1']] : [C['1,' + d], C['-1,' + d]]; if (con[i] && u[0].all && u[1].all) m[i] = RH * PK }
+  c.roof = { m, C }; const base = ROOF[c.c], V = (p, h) => [p[0], RY + h, p[1]], step = RH / 4, tile = [lin(base), lin(tint(base, 0.07)), lin(tint(base, 0.03))], dark = lin(tint(base, -0.24)), trim = lin('#fff3dc')
+  const cut = (P, lo, keepUp) => { const o = []; for (let i = 0; i < P.length; i++) { const p = P[i], q = P[(i + 1) % P.length], pi = keepUp ? p[1] >= lo : p[1] <= lo, qi = keepUp ? q[1] >= lo : q[1] <= lo; if (pi) o.push(p); if (pi !== qi) { const t = (lo - p[1]) / (q[1] - p[1]); o.push([lerp(p[0], q[0], t), lo, lerp(p[2], q[2], t)]) } } return o }
+  const fan = (P, col) => { for (let i = 1; i + 1 < P.length; i++) b.tri(P[0], P[i], P[i + 1], col) }
+  const face = (p, q, s) => { if ((q[2] - p[2]) * (s[0] - p[0]) - (q[0] - p[0]) * (s[2] - p[2]) < 0) [q, s] = [s, q]; const hi = Math.max(p[1], q[1], s[1]), lo = Math.min(p[1], q[1], s[1]); if (hi - lo < 1e-4) { fan([p, q, s], tile[0]) } else for (let k = Math.floor((lo - RY) / step + 1e-6); RY + k * step < hi - 1e-6; k++) { const y0 = RY + k * step, T = cut(cut([p, q, s], y0, true), y0 + step, false); if (T.length < 3) continue; fan(cut(T, y0 + 0.03, false), dark); fan(cut(T, y0 + 0.03, true), tile[((k % 3) + 3) % 3]) } b.tri([p[0], RY, p[2]], [s[0], RY, s[2]], [q[0], RY, q[2]], dark) }
+  const mid = V([0, 0], RH); for (let i = 0; i < 4; i++) {
+    const [a, d] = S[i], e = con[i] ? 0.5 : EV, M = V([a * e, d * e], m[i]), k = a ? [C[a + ',1'], C[a + ',-1']] : [C['-1,' + d], C['1,' + d]]
+    for (const q of k) face(mid, M, V(q.p, q.h))
+    if (con[i]) continue; const gable = m[i] > 0, seq = [k[0], k[1]].map((q) => V(q.p, q.h)); if ((seq[1][0] - seq[0][0]) * d - (seq[1][2] - seq[0][2]) * a < 0) seq.reverse(); const E = [seq[0], M, seq[1]], th = gable ? 0.075 : 0.05
+    for (let j = 0; j < 2; j++) { const p = E[j], q = E[j + 1]; b.quad([p[0], p[1] - th, p[2]], [q[0], q[1] - th, q[2]], q, p, gable ? trim : dark) }
+    if (gable) { const o = 0.5 - 0.03, u = EV - 0.03, q = (s, yy) => [a * o + d * s, yy, d * o - a * s]; b.tri(q(-u, RY), q(u, RY), q(0, RY + RH - 0.03), lin(w)); at(i, -0.075, RY + 0.12, o - 0.01, 0.15, 0.16, 0.03, '#fff8e8'); at(i, -0.05, RY + 0.145, o, 0.1, 0.11, 0.03, '#7ea6b4', 1.3); lamp(i, 0, RY + 0.2, 1.3) }
+  }
+  if (r() < (n > 2 ? 0.2 : n > 1 ? 0.3 : 0.5)) { const o = [[0.22, -0.2], [-0.22, -0.2], [-0.22, 0.2], [0.22, 0.2]].find(([a, d]) => !C[Math.sign(a) + ',' + Math.sign(d)].all); if (o) { b.box(o[0] - 0.075, RY + 0.1, o[1] - 0.075, 0.15, 0.52, 0.15, '#b87b62', 0, 0.86); b.box(o[0] - 0.1, RY + 0.6, o[1] - 0.1, 0.2, 0.05, 0.2, '#8a574a'); c.smoke = [o[0], RY + 0.7, o[1]] } }
+}
+const roofAt = (c, lx, lz) => { const q = c.roof; if (!q) return -1; if (q.flat) return q.flat; const ax = Math.min(1, Math.abs(lx) * 2), az = Math.min(1, Math.abs(lz) * 2), k = q.C[(lx < 0 ? -1 : 1) + ',' + (lz < 0 ? -1 : 1)].h, mx = q.m[lx < 0 ? 3 : 1], mz = q.m[lz < 0 ? 2 : 0]; return ax >= az ? RH + (mx - RH) * ax + (k - mx) * az : RH + (mz - RH) * az + (k - mz) * ax }
+
+// after any change: only the blocks whose neighbourhood really changed are built again, and they show it with a small jump
+function around(x, z, jump = true) { for (const c of house.values()) if (Math.abs(c.x - x) <= 2 && Math.abs(c.z - z) <= 2) { const s = sigOf(c); if (s !== c.sig) { buildCell(c); if (jump) c.s.kick(2.6) } } town() }
+function town() { stack = [...house.values()].sort((a, b) => a.y - b.y); const p = [], th = []; for (const c of stack) for (const l of c.lights) { p.push(l[0], l[1], l[2]); th.push(l[3]) } halo.geometry.dispose(); halo.geometry = new THREE.BufferGeometry(); halo.geometry.setAttribute('position', new THREE.Float32BufferAttribute(p, 3)); halo.geometry.setAttribute('th', new THREE.Float32BufferAttribute(th, 1)); halo.visible = p.length > 0 }
+function ripple(x, y, z, k) { for (const c of house.values()) { const d = Math.hypot(c.x - x, c.y - y, c.z - z); if (d > 0 && d < 7) wave.push({ c, t: d * 0.038, k: k * 2.6 / (1 + d * 0.8) }) } for (const t of trees) { const d = Math.hypot(t.x - x, t.z - z); if (d < 6 && t.sp) wave.push({ tr: t, t: d * 0.038, k: k * 2.4 / (1 + d) }) } }
+function ring(x, z, k) { const v = sea.material.uniforms.rp.value[ringN++ % 6]; v.set(P0(x), P0(z), 0, k) }
+function burst(x, y, z, hex, n = 14, v = 1) { for (let i = 0; i < n; i++) { if (bits.length > 410) bits.shift(); const a = rand(TAU), s = rand(0.7, 3.2) * v; bits.push({ x: x + rand(-0.4, 0.4), y: y + rand(-0.3, 0.4), z: z + rand(-0.4, 0.4), vx: Math.cos(a) * s, vy: rand(1.6, 5) * v, vz: Math.sin(a) * s, r: rand(0.05, 0.13), a: rand(6), t: 0, life: rand(0.7, 1.4), c: new THREE.Color(tint(hex, rand(-0.2, 0.25))) }) } }
+// a short-lived block: it swells up out of the sea or sinks back into the ground
+function pop(x, y, z, h, hex, from, to, kick, side) { const b = new Pack(); b.box(-0.5, 0, -0.5, 1, h, 1, hex, 0, 0.85); if (side) b.box(-0.503, 0, -0.503, 1.006, h - 0.2, 1.006, side, 0, 0.85); const m = new THREE.Mesh(b.geo(), mat); m.position.set(P0(x), y, P0(z)); m.castShadow = m.receiveShadow = true; isle.add(m); const s = new K.Spring(from, 420, 20); s.to = to; s.kick(kick); m.scale.set(1, Math.max(0.01, from), 1); pops.push({ m, s, to, t: 0 }) }
+
+// ── what is under the pointer: walk the ray from block to block ──
+const ro = new THREE.Vector3(), rd = new THREE.Vector3()
+function pick(g, sx = g.p.x, sy = g.p.y) {
+  ro.set(sx / g.w * 2 - 1, 1 - sy / g.h * 2, -1).unproject(cam); cam.getWorldDirection(rd)
+  let t = Math.max(0, (TOP + 2.4 - ro.y) / rd.y); const e = 1e-9, ox = ro.x + N / 2, oy = ro.y + 0.5, oz = ro.z + N / 2, dx = Math.abs(rd.x) < e ? e : rd.x, dy = rd.y, dz = Math.abs(rd.z) < e ? e : rd.z
+  let x = Math.floor(ox + dx * t), y = Math.floor(oy + dy * t), z = Math.floor(oz + dz * t), prev = null
+  const nx = dx > 0 ? 1 : -1, nz = dz > 0 ? 1 : -1; let tx = ((dx > 0 ? x + 1 : x) - ox) / dx, ty = (y - oy) / dy, tz = ((dz > 0 ? z + 1 : z) - oz) / dz
+  for (let i = 0; i < 160 && y > -3; i++) {
+    const t1 = Math.min(tx, ty, tz)
+    if (inside(x, z)) {
+      const h = L(x, z); if (has(x, y, z)) return { x, y, z, type: 'house', face: prev || [x, y + 1, z] }
+      if (h >= 0 && y < h) { let f = prev || [x, h, z]; if (!inside(f[0], f[2])) f = [x, h, z]; return { x, y: h, z, type: 'land', face: f, side: f[0] !== x || f[2] !== z } }
+      if (h < 0 && y < 0) { const ts = (SEA + 0.5 - oy) / dy; if (ts <= t1) return { x, y: 0, z, type: 'sea', face: [x, 0, z] } }
+      // the roof reaches into the cell above its house, and so do trees
+      const c = house.get(key(x, y - 1, z)); if (c && c.roof) for (let k = 0; k <= 8; k++) { const q = lerp(t, t1, k / 8), fy = oy + dy * q - y; if (fy < roofAt(c, ox + dx * q - x - 0.5, oz + dz * q - z - 0.5) - 0.04) return { x, y: y - 1, z, type: 'house', face: [x, y, z] } }
+      if (h > 0 && (y === h || y === h + 1)) for (const tr of trees) if (tr.x === x && tr.z === z) for (let k = 0; k <= 6; k++) { const q = lerp(t, t1, k / 6), fy = oy + dy * q - h; if (fy < 1.1 * tr.s && Math.hypot(ox + dx * q - x - 0.5 - tr.a, oz + dz * q - z - 0.5 - tr.b) < 0.27 * tr.s) return { x, y: h, z, type: 'tree', tree: tr, face: [x, h, z] } }
+    } else if (y < -1) return null
+    prev = [x, y, z]; t = t1; if (t1 === tx) { x += nx; tx = ((dx > 0 ? x + 1 : x) - ox) / dx } else if (t1 === ty) { y--; ty = (y - oy) / dy } else { z += nz; tz = ((dz > 0 ? z + 1 : z) - oz) / dz }
+  }
+  return null
+}
+const fits = (h) => { const [x, y, z] = h.face; return inside(x, z) && y <= TOP && !has(x, y, z) }
+const nope = () => { if (A.limit('nope', 120)) A.tone({ f: 170, f2: 120, g: 0.1, d: 0.1, send: 0.05 }) }
+
+function place(h, g) {
+  const [x, y, z] = h.face; if (!fits(h)) return nope()
+  if (h.type === 'sea') {
+    land[z * N + x] = 0; buildLand(); shore(); around(x, z); pop(x, SEA - 0.3, z, 0.46, '#f0d9a2', 0.3, 1, 9); burst(P0(x), -0.4, P0(z), '#bfeee6', 14, 0.9); burst(P0(x), -0.4, P0(z), '#f0d9a2', 7, 0.7); ring(x, z, 1); ripple(x, 0, z, 0.7)
+    A.hit({ f: 500, f2: 1400, q: 0.9, g: 0.17, d: 0.2 }); A.hit({ f: 900, f2: 300, q: 0.8, g: 0.16, d: 0.13, when: 0.03 }); A.thud(0.24, 96); return }
+  const c = { x, y, z, c: colour, s: null }; house.set(key(x, y, z), c); buildCell(c); c.s.x = has(x, y - 1, z) ? 0.5 : 0.34; c.s.kick(9); around(x, z); c.s.v = Math.min(c.s.v, 9); if (y === L(x, z)) buildLand(); ripple(x, y, z, 1); burst(P0(x), y - 0.42, P0(z), '#f1e4cc', 8, 0.55); g.shake(0.06); if (L(x, z) < 1 && y < 2) ring(x, z, 0.5)
+  const pan = P0(x) / N; A.pluck(y + ((x * 2 + z) % 3), { g: 0.13, d: 0.38, pan }); A.hit({ f: rand(700, 860), f2: 280, q: 1.4, g: 0.28, d: 0.055, pan }); A.tone({ f: 165 + y * 12, f2: 88, g: 0.22, d: 0.09, pan })
+}
+function remove(h, g) {
+  const pan = P0(h.x) / N
+  if (h.type === 'tree') { fell(h.tree); ripple(h.x, h.y, h.z, -0.4); A.hit({ f: 2300, f2: 700, q: 0.7, g: 0.2, d: 0.13, pan }); A.hit({ f: 480, f2: 200, q: 1.6, g: 0.24, d: 0.06, pan }); return }
+  if (h.type === 'house') {
+    const k = key(h.x, h.y, h.z), c = house.get(k); if (!c) return; house.delete(k); c.s.to = 0; c.s.k = 700; c.s.c = 30; c.s.kick(1.5); c.dead = 0; pops.push({ m: c.m, s: c.s, to: 0, t: 0, c }); const roofed = !!c.roof
+    burst(P0(h.x), h.y, P0(h.z), WALL[c.c], 15); if (roofed) burst(P0(h.x), h.y + 0.5, P0(h.z), ROOF[c.c], 11); around(h.x, h.z); if (h.y === L(h.x, h.z)) buildLand(); ripple(h.x, h.y, h.z, -0.9); g.shake(0.1)
+    A.hit({ f: 1300, f2: 300, q: 0.7, g: 0.27, d: 0.11, pan }); A.tone({ f: 380 + h.y * 14, f2: 170, g: 0.12, d: 0.1, pan }); for (let i = 0; i < 4; i++) A.hit({ f: rand(800, 2000), q: 2.6, g: 0.055, d: 0.03, when: 0.06 + i * rand(0.04, 0.06), pan })
+  } else if (h.type === 'land') {
+    const i = h.z * N + h.x, was = land[i]; if (was < 0) return; land[i]--; buildLand(); if (land[i] < 0) shore(); around(h.x, h.z); for (const t of trees) if (t.x === h.x && t.z === h.z && t.sp) t.sp.kick(-3)
+    if (was) pop(h.x, was - 1.5, h.z, 1, '#88b556', 1, 0, 0, '#b57a52'); burst(P0(h.x), was - 0.5, P0(h.z), was ? '#b57a52' : '#ecd29a', 20); if (was) burst(P0(h.x), was - 0.4, P0(h.z), '#88b556', 6); ripple(h.x, h.y, h.z, -0.7); g.shake(0.1)
+    A.hit({ f: 620, f2: 160, q: 0.8, g: 0.34, d: 0.12, type: 'lowpass', pan }); A.hit({ f: rand(1200, 1600), f2: 500, q: 1, g: 0.09, d: 0.08, pan }); if (land[i] < 0) { ring(h.x, h.z, 1.1); burst(P0(h.x), -0.5, P0(h.z), '#bfeee6', 14); A.hit({ f: 700, f2: 1700, q: 0.9, g: 0.13, d: 0.24, when: 0.05, pan }) }
+  } else nope()
+}
+
+let foot = 37; const BAR = (g) => ({ x: g.w / 2 - 2.5 * 46, y: g.h - 55 - foot }), inBar = (g) => !K.auto && Math.abs(g.p.y - BAR(g).y) < 24 && Math.abs(g.p.x - g.w / 2) < 149
+const paint = (i) => { if (i !== colour) A.pluck(i, { g: 0.07, d: 0.2 }); colour = i; swatch[i].kick(7) }
+function aim(g) {   // the camera: one fixed angle, four sides, closer to whatever one points at
+  const asp = g.w / g.h, z = zoomV * 0.62 * Math.max(1, 1.45 / asp); cam.left = -z * asp; cam.right = z * asp; cam.top = z; cam.bottom = -z; cam.position.set(look.x + Math.sin(turn) * 34, 29.7, look.z + Math.cos(turn) * 34); cam.lookAt(look.x, 0.7, look.z); cam.translateX(g.sx * 0.006); cam.translateY(g.sy * 0.006); cam.updateProjectionMatrix(); cam.updateMatrixWorld(); return z
+}
+function update(dt, g) {
+  const p = g.p
+  if (g.hit('KeyQ')) { turnTo += Math.PI / 2; A.hit({ f: 600, f2: 1200, q: 0.8, g: 0.05, d: 0.16 }) } if (g.hit('KeyE')) { turnTo -= Math.PI / 2; A.hit({ f: 1200, f2: 600, q: 0.8, g: 0.05, d: 0.16 }) }
+  for (let i = 0; i < 6; i++) { if (g.hit('Digit' + (i + 1))) paint(i); swatch[i].step(dt) }
+  if (p.wheel) {   // zoom towards the pointer
+    const was = zoomT; zoomT = clamp(zoomT * (1 + clamp(p.wheel, -90, 90) * 0.0012), 4.5, 15); const f = 1 - zoomT / was, z = was * 0.62 * Math.max(1, 1.45 * g.h / g.w), X = (p.x / g.w * 2 - 1) * z * g.w / g.h, Y = (1 - p.y / g.h * 2) * z / 0.65, s = Math.sin(turn), c = Math.cos(turn), M = 8 * clamp((11.2 - zoomT) / 5)
+    look.tx = clamp(look.tx + (X * c - Y * s) * f, -M, M); look.tz = clamp(look.tz + (-X * s - Y * c) * f, -M, M)
+  }
+  turn = damp(turn, turnTo, 10, dt); zoomV = damp(zoomV, zoomT, 10, dt); look.x = damp(look.x, look.tx, 10, dt); look.z = damp(look.z, look.tz, 10, dt)
+  day = (day + dt * (g.key('KeyT') ? 0.13 : 0.0045 * g.feel.day)) % 1
+  const bar = inBar(g); if (bar && (p.lp || p.rp)) { const i = Math.round((p.x - BAR(g).x) / 46); if (i >= 0 && i < 6) paint(i) }
+  if (g.frame !== hoverF || p.lp || p.rp) { hoverF = g.frame; hover = bar ? null : pick(g); if (!bar && (p.lp || p.rp)) { if (!hover) nope(); else if (p.lp) place(hover, g); else remove(hover, g); hover = pick(g) } }
+  for (let i = wave.length - 1; i >= 0; i--) { const w = wave[i]; w.t -= dt; if (w.t <= 0) { if (w.c) { w.c.hop.kick(w.k * 1.6 * g.feel.bounce); w.c.s.kick(-w.k * 1.45 * g.feel.bounce) } else w.tr.sp.kick(w.k * 1.6 * g.feel.bounce); wave.splice(i, 1) } }
+  for (const c of stack) { c.s.step(dt); c.hop.step(dt) } for (const t of trees) if (t.sp) { t.sp.step(dt); t.y = damp(t.y, L(t.x, t.z), 22, dt) }
+  for (let i = pops.length - 1; i >= 0; i--) { const q = pops[i]; q.t += dt; q.s.step(dt); if (q.t > 0.6 || (q.to === 0 && q.s.x < 0.03)) { isle.remove(q.m); q.m.geometry.dispose(); pops.splice(i, 1) } }
+  for (const v of sea.material.uniforms.rp.value) v.z += dt
+  for (let i = bits.length - 1; i >= 0; i--) { const b = bits[i]; b.t += dt; b.vy -= 14 * dt; b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt; b.a += dt * 7; const gx = Math.round(b.x + (N - 1) / 2), gz = Math.round(b.z + (N - 1) / 2), l = L(gx, gz), f = l < 0 ? SEA : l - 0.46; if (b.y < f && b.vy < 0) { if (l < 0) b.t = 9; else { b.y = f; b.vy *= -0.36; b.vx *= 0.6; b.vz *= 0.6 } } if (b.t > b.life) bits.splice(i, 1) }
+  { const q = g.t * 0.07, bx = Math.round(Math.cos(q) * boatR + 8), bz = Math.round(Math.sin(q) * boatR + 8); let near = false; for (let a = -2; a < 3; a++) for (let d = -2; d < 3; d++) if (L(bx + a, bz + d) >= 0) near = true; boatR = damp(boatR, near ? boatR + 1.5 : 11, near ? 1.6 : 0.25, dt) }
+  hum.set(0.02 + 0.008 * Math.sin(g.t * 0.5), 400 + Math.sin(g.t * 0.6) * 110)
+}
+function resize(g) { foot = document.querySelector('.k-keys')?.offsetHeight || 37; if (!R) return; R.setPixelRatio(g.dpr); R.setSize(g.w, g.h, false) }
+
+const col = (h) => new THREE.Color(h), DAY = { noon: col('#fff1d8'), low: col('#ff9d5e'), moon: col('#93aaff'), sky: col('#cfe4ff'), skyLow: col('#e0b9c8'), skyN: col('#6d7fd0'), earth: col('#c9a782'), earthN: col('#4a4a86'), white: col('#ffffff'), seaLow: col('#ffc3a4'), seaN: col('#5b76b8') }, tmp = new THREE.Vector3()
+function render(ctx, g) {
+  const z = aim(g)
+  // one slow day: the light carries most of the mood
+  const s = Math.sin(day * TAU) + 0.24, n = K.smooth(0.1, -0.3, s), low = Math.exp(-Math.pow((s - 0.16) / 0.3, 2)), sa = clamp((day + 0.04) / 0.58) * Math.PI, moon = n > 0.5
+  sun.position.set(moon ? 13 : Math.cos(sa) * 21 + 6, moon ? 20 : Math.max(7.5, Math.sin(sa) * 23), moon ? 6 : 13); sun.color.copy(DAY.noon).lerp(DAY.low, low * 0.7); if (moon) sun.color.copy(DAY.moon); sun.intensity = moon ? (n - 0.5) * 2 * 1.15 : 2.75 * Math.pow(1 - n * 2, 0.7)
+  hemi.intensity = lerp(1.55, 1.0, n); hemi.color.copy(DAY.sky).lerp(DAY.skyLow, low * 0.55).lerp(DAY.skyN, n); hemi.groundColor.copy(DAY.earth).lerp(DAY.earthN, n); glow.value = clamp(Math.max(n * 1.15, low * 0.6 * (day > 0.25 && day < 0.9 ? 1 : 0.4)))
+  const U = sea.material.uniforms, sl = Math.hypot(sun.position.x, sun.position.z); U.t.value = g.t; U.sunC.value.copy(DAY.white).lerp(DAY.seaLow, low * 0.5).lerp(DAY.seaN, n * 0.92); const k = Math.min(1.1, sl / sun.position.y * 0.6) * (moon ? n - 0.5 : 1 - n * 2); U.sunD.value.set(sun.position.x / sl * k, sun.position.z / sl * k); birds.mat.color.copy(U.sunC.value)
+  // stacks squash like an accordion: every floor stands on the one below
+  for (const c of stack) { const q = Math.max(0.02, c.s.x), d = house.get(key(c.x, c.y - 1, c.z)); c.q = q; c.off = (d ? d.off + d.q - 1 : 0) + c.hop.x * (d ? 0.02 : 0.05); const w = 1 + (1 - q) * 0.3; c.m.scale.set(w, q, w); c.m.position.set(P0(c.x), c.y + c.off - (1 - q) * 0.5, P0(c.z)) }
+  for (const q of pops) { const v = Math.max(0.01, q.s.x); if (q.c) { q.m.scale.setScalar(v); q.m.position.y = q.c.y - (1 - v) * 0.3 } else q.m.scale.y = v }
+  for (const t of trees) if (t.m) { const q = t.sp.x, w = t.s * (2 - q); t.m.position.set(P0(t.x) + t.a, t.y - 0.5, P0(t.z) + t.b); t.m.scale.set(w, t.s * q, w); t.m.rotation.z = Math.sin(g.t * 1.3 + t.x) * 0.03; t.m.rotation.x = Math.cos(g.t * 1.1 + t.z) * 0.025 }
+  bitMesh.count = bits.length; for (let i = 0; i < bits.length; i++) { const b = bits[i]; dummy.position.set(b.x, b.y, b.z); dummy.rotation.set(b.a, b.a * 0.7, 0); dummy.scale.setScalar(b.r * clamp((b.life - b.t) * 4)); bitMesh.setColorAt(i, b.c); dummy.updateMatrix(); bitMesh.setMatrixAt(i, dummy.matrix) } bitMesh.instanceMatrix.needsUpdate = true; bitMesh.instanceColor.needsUpdate = true
+  for (const b of birds) { const q = g.t * 0.2 + b.a; b.m.position.set(Math.cos(q) * b.r, b.h + Math.sin(g.t * 0.7 + b.f) * 0.4, Math.sin(q) * b.r); b.m.rotation.set(0, -q, 0); b.m.scale.set(1, 1 + Math.sin(g.t * 9 + b.f) * 1.8, 1).multiplyScalar(1.15) }
+  { const q = g.t * 0.07; boat.position.set(Math.cos(q) * boatR, SEA - 0.05 + Math.sin(g.t * 1.4) * 0.03, Math.sin(q) * boatR); boat.rotation.set(Math.sin(g.t * 1.1) * 0.05, -q - Math.PI / 2, Math.sin(g.t * 1.3) * 0.06); boat.scale.setScalar(1.3) }
+  { const on = !!hover && fits(hover), wet = on && hover.type === 'sea', G = wet ? ghostSea : ghost; ghost.visible = on && !wet; ghostSea.visible = !!wet; if (on) { const f = hover.face, pu = 1 + Math.sin(g.t * 5) * 0.008; G.position.set(P0(f[0]), wet ? -0.6 : f[1], P0(f[2])); G.scale.setScalar(pu); const c = wet ? '#fff0c4' : tint(WALL[colour], 0.45); G.children[0].material.color.set(c).multiplyScalar(1 - n * 0.45); G.children[1].material.color.copy(G.children[0].material.color) } }
+  halo.material.uniforms.px.value = 1.25 * g.h * g.dpr / (2 * z)
+  R.render(scene, cam)
+  ctx.clearRect(0, 0, g.w, g.h)
+  // smoke, drawn soft on top
+  for (const c of stack) if (c.smoke) for (let i = 0; i < 4; i++) { const t = (g.t * 0.16 + i / 4 + c.x * 0.13) % 1; tmp.set(P0(c.x) + c.smoke[0] + t * 0.5 + Math.sin(t * 6 + c.z) * 0.07, c.y + c.off + c.smoke[1] + t * 1.4, P0(c.z) + c.smoke[2] - t * 0.25).project(cam); K.stamp(ctx, '#fffaf0', (tmp.x + 1) / 2 * g.w, (1 - tmp.y) / 2 * g.h, (0.13 + t * 0.36) * g.h / (2 * z), 0.6 * (1 - t) * Math.min(1, t * 6) * (1 - n * 0.6), false) }
+  if (!K.auto) {
+    const { x: cx, y: cy } = BAR(g), at = inBar(g) ? Math.round((g.p.x - cx) / 46) : -1; ctx.fillStyle = '#1b1613b8'; ctx.beginPath(); ctx.roundRect(cx - 34, cy - 24, 6 * 46 + 22, 48, 15); ctx.fill()
+    for (let i = 0; i < 6; i++) { const X = cx + i * 46, on = i === colour, q = 1 + swatch[i].x + (on ? 0.12 : i === at ? 0.07 : 0); ctx.save(); ctx.translate(X, cy + 12 - on * 3); ctx.scale(2 - q > 0.6 ? 1 + (q - 1) * 0.5 : 1, q); ctx.fillStyle = ROOF[i]; ctx.beginPath(); ctx.moveTo(-15, -14); ctx.lineTo(0, -27); ctx.lineTo(15, -14); ctx.fill(); ctx.fillStyle = WALL[i]; ctx.beginPath(); ctx.roundRect(-11, -14, 22, 15, [0, 0, 3, 3]); ctx.fill(); ctx.restore(); if (on) { ctx.fillStyle = '#ffd98a'; ctx.beginPath(); ctx.roundRect(X - 8, cy + 16, 16, 3, 2); ctx.fill() } } }
+  ctx.fillStyle = '#fffaf0'; ctx.strokeStyle = '#3a2a24aa'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(g.p.x, g.p.y, 5, 0, TAU); ctx.fill(); ctx.stroke()
+}
+K.start({
+  id: '09-tiny-isle', title: 'Tiny Isle', line: 'Build up, dig down. Each block works out what it wants to be.', gl: true, maxDpr: 2, step: 1 / 120, resize,
+  keys: [['Click', 'build'], ['Right-click', 'dig away'], ['1 to 6', 'colour'], ['Q E', 'turn'], ['Scroll', 'zoom'], ['Hold T', 'time passes']],
+  feel: [{ key: 'bounce', label: 'How much things bounce', min: 0, max: 3, value: 1 }, { key: 'day', label: 'Speed of the day', min: 0, max: 8, value: 1 }, { key: 'shake', label: 'Shake', min: 0, max: 4, value: 1 }],
+  init, render, update,
+  async bot(b, g) {
+    const v = new THREE.Vector3()
+    // find a spot on the screen that really hits the wanted cell, like a hand would
+    const spot = (ok, x, y, z) => { for (const [a, h, d] of [[0, -0.5, 0], [0, 0, 0], [0.25, -0.5, 0.25], [-0.25, -0.5, 0.25], [0.25, -0.5, -0.25], [-0.3, -0.5, -0.3], [0, 0.3, 0], [0.5, 0, 0], [-0.5, 0, 0], [0, 0, 0.5], [0, 0, -0.5]]) { v.set(P0(x) + a, y + h, P0(z) + d).project(cam); const X = (v.x + 1) / 2 * g.w, Y = (1 - v.y) / 2 * g.h, q = pick(g, X, Y); if (q && ok(q)) return [X / g.w, Y / g.h] } return null }
+    const build = async (x, z, c) => { let y = Math.max(0, L(x, z)); while (has(x, y, z)) y++; const q = spot((h) => h.face[0] === x && h.face[1] === y && h.face[2] === z, x, y, z); if (!q) return; colour = c; await b.click(q[0], q[1], 'l', 40); await b.wait(110) }
+    const dig = async (x, z) => { const q = spot((h) => h.type === 'land' && h.x === x && h.z === z, x, L(x, z), z); if (q) { await b.click(q[0], q[1], 'r', 40); await b.wait(150) } }
+    await b.wait(300); for (const [x, z, c] of [[9, 10, 1], [10, 10, 2], [10, 9, 2], [9, 9, 1], [9, 9, 1], [10, 9, 3], [8, 9, 0], [11, 10, 3], [11, 9, 3], [11, 11, 4], [10, 11, 4], [9, 11, 4], [7, 9, 5], [7, 10, 5], [7, 9, 5], [8, 9, 0], [6, 9, 5], [11, 11, 4], [11, 8, 1], [10, 8, 2]]) await build(x, z, c)
+    await b.wait(700); turnTo += Math.PI / 2; await b.wait(1300); for (const [x, z] of [[12, 12], [13, 11], [12, 11], [5, 12], [5, 11]]) await dig(x, z); await b.wait(500); turnTo -= Math.PI / 2; g.keys.add('KeyT'); await b.wait(2400); g.keys.delete('KeyT'); await b.wait(1800)
+    g.keys.add('KeyT'); while (day > 0.3 || day < 0.2) await b.wait(30); g.keys.delete('KeyT')
+    for (const c of [...stack].reverse()) if (!((c.x === 8 && c.z === 9 && c.y < 3) || (c.y === 1 && ((c.x === 9 && c.z === 9) || (c.x === 8 && c.z === 10))))) { remove({ type: 'house', x: c.x, y: c.y, z: c.z }, g); await b.wait(70) }
+    for (const [x, z, h] of [[12, 12, 1], [13, 11, 1], [12, 11, 1], [5, 12, 1], [5, 11, 1]]) if (L(x, z) < h && inside(x, z)) { land[z * N + x] = home[z * N + x]; } buildLand(); shore(); around(10, 10); await b.wait(700)
+  },
+})
+const home = land.slice()
+</script></body></html>

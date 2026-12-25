@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Scoop · Ten small worlds</title><meta name="description" content="Vacuum up the ground and pour it back wherever you like."><meta name="theme-color" content="#15110f"><link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="kit.css"></head><body>
+<script src="kit.js"></script>
+<script>
+'use strict'
+const { clamp, lerp, damp, rand, TAU, audio: A } = K
+// ground: W x H cells of CS units, a smooth amount of soil in each (0..1, the surface is where it crosses .5)
+const W = 512, H = 256, CS = 8, VIEW = 740
+const d = new Float32Array(W * H), hard = new Float32Array(W * H), grass = new Float32Array(W * H), orig = new Uint8Array(W * H)
+const px = new Uint8Array(W * H * 4), surf = new Float32Array(W)
+let texG, texS, sh, dy0 = 0, dy1 = H, L, zoom = 1
+const LW = W / 4, LH = H / 4
+const cam = { x: 0, y: 0 }
+const me = { x: 0, y: 0, vx: 0, vy: 0, r: 17, ground: 0, face: 1, walk: 0, sq: new K.Spring(0, 300, 14), aim: 0, tank: 0.25, bulge: new K.Spring(0, 260, 11), kick: new K.Spring(0, 400, 20), jet: 0, scarf: [], nx: 0, ny: 0, seeds: [], seedT: 0, fullT: 0 }
+const bits = [], items = [], puffs = [], brush = { x: 0, y: 0, on: 0, flat: null, acc: 0, crumb: 0, bite: 0 }
+let vac, jetS, combo = 0, comboT = 0, found = 0, eaten = 0
+const CELL = 0.00055, R0 = 46                                   // how much one cell of soil fills the tank, how wide the nozzle bites
+const SOIL = [[142, 88, 58], [121, 73, 52], [164, 106, 66]], STONE = [[112, 104, 122], [92, 86, 106]]
+
+const at = (x, y) => { x = clamp(x / CS - 0.5, 0, W - 1.001); y = clamp(y / CS - 0.5, 0, H - 1.001); const i = x | 0, j = y | 0, u = x - i, v = y - j, k = j * W + i; return (d[k] * (1 - u) + d[k + 1] * u) * (1 - v) + (d[k + W] * (1 - u) + d[k + W + 1] * u) * v }
+const grad = (x, y) => { const e = 9; const gx = at(x + e, y) - at(x - e, y), gy = at(x, y + e) - at(x, y - e), l = Math.hypot(gx, gy) || 1; return [gx / l, gy / l, l / (2 * e)] }
+const put = (k) => { const o = k * 4; px[o] = d[k] * 255; px[o + 1] = hard[k] * 255; px[o + 2] = grass[k] * 255; px[o + 3] = orig[k] }
+const near = (x, y, r) => { for (let i = 0; i < 8; i++) if (at(x + Math.cos(i / 8 * TAU) * r, y + Math.sin(i / 8 * TAU) * r) > 0.5) return true; return false }
+const rumble = (g, v) => { g.trauma = Math.max(g.trauma, v * g.feel.shake) }      // a steady tremble that never builds up
+const touch = (j) => { if (j < dy0) dy0 = j; if (j + 1 > dy1) dy1 = j + 1 }
+
+const FRAG = `
+uniform sampler2D G,S;uniform vec2 cam,view,world;uniform float t;uniform vec4 br;
+float D(vec2 p){return texture(G,p/world).r;}
+vec3 hill(vec2 p,float s,float b,float a){float y=b+a*(vn(vec2(p.x*s,3.))*1.4+vn(vec2(p.x*s*3.1,8.))*.4);return vec3(y);}
+vec3 slab(vec2 p){vec2 i=floor(p),f=fract(p);float a=9.,b=9.,id=0.;for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){vec2 g=vec2(x,y);float l=length(g+vec2(h21(i+g),h21(i+g+7.7))*.86-f);if(l<a){b=a;a=l;id=h21(i+g+3.3);}else if(l<b)b=l;}return vec3(a,b-a,id);}
+void main(){
+  vec2 p=cam+v*view;
+  // the ground leans towards the nozzle and shivers while it is being pulled
+  vec2 q=br.xy-p;float ql=length(q),R=br.w;float f=exp(-ql*ql/(R*R*1.7));
+  vec2 w=p-normalize(q+.001)*f*br.z*(5.+4.*sin(t*46.+ql*.16)) + vec2(sin(p.y*.11+t*61.),cos(p.x*.13+t*57.))*f*abs(br.z)*2.2;
+  vec4 g=texture(G,w/world);float dd=g.r;float aa=fwidth(dd)*.8+.012;float s=smoothstep(.5-aa,.5+aa,dd);float back=smoothstep(.45,.55,g.a);
+  vec3 light=texture(S,p/world).rgb*1.35;
+  vec3 sky=vec3(0),wall=vec3(0),col=vec3(0);float layers=vn(p*vec2(.004,.03)+vec2(0.,vn(p*.01)*2.));
+  if(s<.999&&back<.999){   // sky with three rows of hills
+  float sy=v.y+cam.y/2400.;
+  sky=mix(vec3(.27,.58,.78),vec3(1.,.83,.64),smoothstep(-.05,.6,sy));
+  float sun=length((v-vec2(.76,.24))*vec2(view.x/view.y,1.));sky=mix(sky,vec3(1.,.88,.62),exp(-sun*4.6)*.75);sky=mix(sky,vec3(1.,.985,.9),smoothstep(.062,.058,sun));
+  for(int i=0;i<3;i++){float k=float(i);vec2 hp=vec2(cam.x*(.12+.13*k)+v.x*view.x,0.);float y=.36+.1*k-cam.y*(.00012+.00014*k)+.23*vn(vec2(hp.x*.0031+k*9.,2.))+.05*vn(vec2(hp.x*.012,k*5.));
+    vec3 hc=mix(vec3(.93,.72,.62),vec3(.40,.56,.52),k/2.);sky=mix(sky,hc,smoothstep(0.,.0035,sy-y));}
+  }
+  if(s<.999&&back>.001){   // the wall behind a dug hole
+  wall=mix(vec3(.235,.150,.125),vec3(.30,.195,.150),layers);wall*=.84+.26*vn(p*.05);wall*=1.-.13*smoothstep(.46,.54,vn(vec2(p.x*.006,p.y*.045)+vn(p*.013)*1.6));wall=mix(wall,wall*1.16,smoothstep(.17,.07,cell(p*.031)));
+  float edgeAO=smoothstep(.02,.5,D(p+vec2(-10.,-14.)))*.4+smoothstep(.0,.5,dd)*.25;
+  wall*=1.-edgeAO*.72;
+  }
+  vec3 bg=mix(sky,wall*(light*1.75+.34),back);
+  if(s>.001){   // solid ground
+  float e=2.6;vec2 n=vec2(texture(G,(w+vec2(e*3.,0))/world).r-texture(G,(w-vec2(e*3.,0))/world).r,texture(G,(w+vec2(0,e*3.))/world).r-texture(G,(w-vec2(0,e*3.))/world).r);
+  float nl=length(n);n=nl>.001?n/nl:vec2(0,1);
+  float band=layers*.6+.4*vn(p*.045);
+  vec3 soil=mix(vec3(.52,.30,.19),vec3(.78,.49,.29),band);
+  soil=mix(soil,vec3(.36,.215,.17),smoothstep(700.,1750.,p.y)*.8);
+  float peb=cell(p*.041);soil=mix(soil,soil*1.28+.03,smoothstep(.2,.14,peb));soil*=.92+.16*vn(p*.42);
+  vec3 sl=slab(p*.0175+.3*vec2(vn(p*.045),vn(p*.045+9.)));vec3 stone=mix(vec3(.37,.345,.44),vec3(.54,.50,.59),sl.z*.75+.25*vn(p*.06));stone*=mix(.66,1.,smoothstep(.0,.13,sl.y));
+  col=mix(soil,stone,smoothstep(.42,.6,g.g+.16*(vn(p*.07)-.5)));
+  float inner=smoothstep(.5,.98,dd);
+  col*=mix(1.22,.86,inner);
+  col+=vec3(1.,.86,.64)*.28*smoothstep(.0,.9,-n.y*.8-n.x*.35)*(1.-smoothstep(.5,.74,dd));   // rim catches the sun
+  col*=1.-.42*smoothstep(.2,1.,n.y)*(1.-smoothstep(.5,.85,dd));
+  float blade=.5+.5*sin(p.x*.62+sin(p.x*.17)*4.);
+  float gr=g.b*smoothstep(.96-.25*blade,.55,dd);
+  col=mix(col,mix(vec3(.33,.50,.22),vec3(.66,.74,.33),smoothstep(.8,.5,dd)),smoothstep(.18,.5,gr));
+  float glow=smoothstep(.42,0.,ql/(R*2.4))*max(0.,abs(br.z));
+  col+=vec3(1.,.72,.36)*glow*.13;
+  col*=light*mix(1.32,1.,inner);
+  }
+  vec3 c=mix(bg,col,s);
+  c=mix(c,c*.42,smoothstep(aa*3.2,0.,abs(dd-.5))*.5*back);
+  c*=1.-.22*pow(length(v-.5)*1.3,3.);
+  O=vec4(pow(c,vec3(.96)),1);
+}`
+
+function build() {
+  K.seedNoise(21)
+  for (let x = 0; x < W; x++) surf[x] = 84 + K.fbm(x * 0.012, 2.2, 3) * 52 + K.noise(x * 0.06, 9) * 3.5
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const k = y * W + x, dep = y - surf[x]
+    let v = clamp(0.5 + dep * 0.22)
+    const cave = Math.abs(K.fbm(x * 0.021, y * 0.03 + 40, 3)) * 1.0 + 0.02
+    if (dep > 13) v = Math.min(v, clamp(0.5 + (cave - 0.055) * 9 + (dep < 24 ? (24 - dep) * 0.06 : 0)))
+    if (x < 4 || x > W - 5 || y > H - 5) v = 1
+    d[k] = v; orig[k] = clamp(0.5 + dep * 0.22) * 255
+    hard[k] = clamp(0.5 + (K.fbm(x * 0.024 + 70, y * 0.036, 3) - 0.13 + dep * 0.0011) * 3.4) * (dep > 6 ? 1 : dep / 6 > 0 ? dep / 6 : 0)
+    grass[k] = Math.abs(dep) < 3.4 ? 1 : 0
+    put(k)
+  }
+  // things worth digging for
+  for (let i = 0; i < 170; i++) { const x = K.randi(8, W - 9), y = Math.round(surf[x] + rand(9, 150)); if (y < H - 9 && d[y * W + x] > 0.9) { const n = K.randi(2, 4); for (let j = 0; j < n; j++) items.push(gem((x + rand(-3.5, 3.5)) * CS, (y + rand(-3, 3)) * CS, 0)) } }
+  let lastTree = 0; for (let x = 6; x < W - 6; x += K.randi(2, 6)) { let t = Math.random(); if (t < 0.14) { if (x - lastTree < 13) t = rand(0.14, 1); else lastTree = x } items.push({ kind: t < 0.14 ? 'tree' : t < 0.4 ? 'shroom' : 'flower', x: x * CS, y: surf[x] * CS + 4, vx: 0, vy: 0, a: 0, va: 0, s: rand(0.75, 1.25), hue: K.pick(['#f6d365', '#f08a8a', '#f4efe6', '#c9a7f0']), sway: rand(TAU), rest: 1, k: 1, free: 0 }) }
+}
+const gem = (x, y) => { const c = K.pick(['#7fe3d4', '#ffcf6b', '#ff9d8a']); return { kind: 'gem', x, y, vx: 0, vy: 0, a: rand(TAU), va: 0, s: rand(0.8, 1.25), hue: c, rest: 1, sway: rand(TAU), k: 1, free: 0 } }
+
+function init(g) {
+  build(); sh = K.shader(g.glc, FRAG); texG = sh.texture('G', W, H, 'rgba8', px); L = new K.Light(LW, LH); texS = sh.texture('S', LW, LH, 'rgba8', L.px)
+  me.x = 250 * CS; me.y = surf[250] * CS - 60
+  for (let i = 0; i < 9; i++) me.scarf.push({ x: me.x, y: me.y, px: me.x, py: me.y })
+  cam.x = me.x - 700; cam.y = me.y - 450
+  vac = A.loop({ type: 'bandpass', q: 1.4, f: 500, tone: 0.05 }); jetS = A.loop({ type: 'lowpass', q: 0.5, f: 420 })
+}
+
+function puff(x, y, vx, vy, r, c, life = 0.6) { if (puffs.length < 220) puffs.push({ x, y, vx, vy, r, c, t: 0, life }) }
+
+function dig(g, dt, flat) {
+  const R = 46 * g.feel.size, rc = Math.ceil(R / CS) + 1, bx = brush.x, by = brush.y, ci = (bx / CS) | 0, cj = (by / CS) | 0
+  let got = 0, stone = 0
+  for (let j = Math.max(1, cj - rc); j <= Math.min(H - 6, cj + rc); j++) for (let i = Math.max(5, ci - rc); i <= Math.min(W - 6, ci + rc); i++) {
+    const X = (i + 0.5) * CS, Y = (j + 0.5) * CS, q = ((X - bx) ** 2 + (Y - by) ** 2) / (R * R); if (q >= 1) continue
+    if (flat !== null && Y > flat) continue
+    const k = j * W + i; if (d[k] <= 0) continue
+    const n = Math.min(d[k], (1 - q) * 4.9 * g.feel.power * dt / (1 + hard[k] * 3.6))
+    d[k] -= n; got += n; if (hard[k] > 0.5) stone += n
+    if (n > 0.002) { grass[k] *= 0.9; if (d[k] < 0.1) hard[k] = 0; put(k); touch(j) }
+    if (n > 0 && Math.random() < n * 0.34 && bits.length < 620) { const c = hard[k] > 0.5 ? K.pick(STONE) : K.pick(SOIL); bits.push({ x: X + rand(-5, 5), y: Y + rand(-5, 5), vx: rand(-60, 60), vy: rand(-60, 60), c, r: rand(1.8, 4.6), t: 0, m: 1, spin: Math.random() < 0.5 ? 1 : -1 }) }
+  }
+  return [got, stone]
+}
+// adds soil around a point, never more than `max` cells of it, and returns how much really went in
+function splat(x, y, r, amt, max, under) {
+  const rc = Math.ceil(r / CS) + 1, ci = (x / CS) | 0, cj = (y / CS) | 0
+  let sum = 0, f = 1
+  for (let pass = 0; pass < 2; pass++) {
+    for (let j = Math.max(1, cj - rc); j <= Math.min(H - 6, cj + rc); j++) for (let i = Math.max(5, ci - rc); i <= Math.min(W - 6, ci + rc); i++) {
+      const X = (i + 0.5) * CS, Y = (j + 0.5) * CS, q = ((X - x) ** 2 + (Y - y) ** 2) / (r * r); if (q >= 1) continue
+      const mx = X - me.x, my = Y - me.y, ml = mx * mx + my * my
+      // never bury the player: close by, soil only goes below the feet, so a bridge starts as a deck to walk on
+      if (under ? ml < 130 || (my < 6 && ml < 680) : ml < 400 || (Math.abs(mx) < 48 && my < me.r + 1 && my > -64)) continue
+      const k = j * W + i, n = Math.min(1 - d[k], (1 - q) * amt); if (n <= 0) continue
+      if (!pass) { sum += n; continue }
+      if (d[k] < 0.5) grass[k] = 0; d[k] += n * f; hard[k] *= 0.9; put(k); touch(j)
+    }
+    if (sum <= 0) return 0
+    if (!pass) f = Math.min(1, max / sum)
+  }
+  return sum * f
+}
+// a clump with nothing left to hold it breaks up and falls
+const lab = new Uint8Array(41 * 41), stack = new Int32Array(41 * 41)
+function crumble() {
+  const c = 20, N = 41, ci = clamp((brush.x / CS) | 0, c + 1, W - c - 2), cj = clamp((brush.y / CS) | 0, c + 1, H - c - 2); lab.fill(0)
+  for (let s0 = 0; s0 < N * N; s0++) {
+    const k0 = (cj - c + ((s0 / N) | 0)) * W + ci - c + (s0 % N); if (lab[s0] || d[k0] <= 0.5) continue
+    let n = 0, top = 0, edge = false; stack[top++] = s0; lab[s0] = 1
+    while (n < top) { const q = stack[n++], i = q % N, j = (q / N) | 0; if (i === 0 || j === 0 || i === N - 1 || j === N - 1) { edge = true; continue } for (const o of [q - 1, q + 1, q - N, q + N]) if (!lab[o] && d[(cj - c + ((o / N) | 0)) * W + ci - c + (o % N)] > 0.5) { lab[o] = 1; stack[top++] = o } }
+    if (edge || top > 130) continue
+    for (let n = 0; n < top; n++) { const q = stack[n]; for (let j = -1; j < 2; j++) for (let i = -1; i < 2; i++) { const x = ci - c + (q % N) + i, y = cj - c + ((q / N) | 0) + j, k = y * W + x; if (d[k] <= 0) continue; me.tank = Math.min(1, me.tank + d[k] * CELL); if (Math.random() < d[k] * 0.4 && bits.length < 620) bits.push({ x: (x + 0.5) * CS, y: (y + 0.5) * CS, vx: rand(-50, 50), vy: rand(-40, 60), c: K.pick(hard[k] > 0.5 ? STONE : SOIL), r: rand(2.4, 5.4), t: 0, m: 1, spin: Math.random() < 0.5 ? 1 : -1 }); d[k] = 0; hard[k] = 0; grass[k] = 0; put(k); touch(y) } }
+    A.hit({ f: 520, f2: 130, q: 0.7, g: 0.16, d: 0.16, type: 'lowpass' })
+  }
+}
+
+function update(dt, g) {
+  const p = g.p, wx = p.x / zoom + cam.x, wy = p.y / zoom + cam.y
+  // walking and jetting
+  const left = g.key('KeyA', 'ArrowLeft'), right = g.key('KeyD', 'ArrowRight'), up = g.key('Space', 'KeyW', 'ArrowUp')
+  const want = (right - left) * 255
+  me.vx = damp(me.vx, want, me.ground > 0 ? 14 : 5, dt)
+  me.buf = g.hit('Space', 'KeyW', 'ArrowUp') ? 0.13 : (me.buf || 0) - dt                // a tap just before landing still jumps
+  if ((up || me.buf > 0) && me.ground > 0 && !me.held) { me.buf = 0; me.vy = -330; me.ground = 0; me.sq.kick(5); A.tone({ f: 190, f2: 330, g: 0.07, d: 0.12 }); me.held = 1 }
+  else if (up && me.vy > -240) { me.vy -= 1750 * dt; me.jet = damp(me.jet, 1, 20, dt); if (Math.random() < 0.5) puff(me.x - me.face * 11 + rand(-3, 3), me.y + 14, me.vx * 0.3 + rand(-25, 25), 170 + rand(60), rand(4, 8), [255, 214, 160], 0.45) }
+  if (!up) { me.held = 0 } if (!up || me.ground > 0) me.jet = damp(me.jet, 0, 10, dt)
+  me.vy += 980 * dt; me.vy = clamp(me.vy, -520, 760)
+  me.x = clamp(me.x + me.vx * dt, 60, W * CS - 60); me.y = Math.max(-200, me.y + me.vy * dt); me.ground -= dt
+  for (let n = 0; n < 2; n++) for (let i = 0; i < 14; i++) {
+    const a = (i / 14) * TAU, cx = me.x + Math.cos(a) * me.r, cy = me.y + Math.sin(a) * me.r, v = at(cx, cy)
+    if (v > 0.5) {
+      const [gx, gy, l] = grad(cx, cy), push = Math.min(6, (v - 0.5) / Math.max(l, 0.012)) * 0.5
+      // small steps are walked over instead of blocking
+      me.x -= gx * push * (Math.abs(gx) > 0.86 && me.ground > 0 ? 0.6 : 1); me.y -= gy * push + (Math.abs(gx) > 0.5 && gy > 0.15 && want && me.ground > 0 ? push * 0.7 : 0)
+      const vn = me.vx * gx + me.vy * gy
+      if (vn > 0) { if (gy > 0.5 && me.vy > 240) { me.sq.kick(-me.vy * 0.018); A.thud(clamp(me.vy / 2400, 0.06, 0.3), 95); for (let q = 0; q < 8; q++) puff(me.x + rand(-14, 14), me.y + 16, rand(-90, 90), rand(-40, 0), rand(4, 9), [190, 150, 120]) } me.vx -= vn * gx; me.vy -= vn * gy }
+      if (gy > 0.45) me.ground = 0.1
+    }
+  }
+  // a step up to a head high is walked, not jumped
+  if (want && me.ground > 0 && Math.abs(me.vx) < 150) {
+    const s = Math.sign(want), free = (h, dx = 12) => { for (let i = 0; i < 10; i++) { const a = i / 10 * TAU; if (at(me.x + s * dx + Math.cos(a) * (me.r - 3), me.y - h + Math.sin(a) * (me.r - 3)) > 0.5) return false } return true }
+    if (!free(0)) for (let h = 5; h <= 32; h += 9) if (free(h) && free(h, 26)) { me.y -= 210 * dt; me.x += s * 90 * dt; me.vy = Math.min(me.vy, 0); break }
+  }
+  if (me.ground > 0 && Math.abs(me.vx) > 20) { const w0 = Math.floor(me.walk); me.walk += Math.abs(me.vx) * dt * 0.034; if (Math.floor(me.walk) !== w0) A.hit({ f: rand(500, 800), g: 0.05, d: 0.05 }) }
+  me.aim = Math.atan2(wy - me.y, wx - me.x); me.face = Math.cos(me.aim) >= 0 ? 1 : -1
+  me.sq.step(dt); me.bulge.step(dt); me.kick.step(dt)
+
+  // the tool: walk along the aim until it meets ground
+  const flatK = g.key('KeyF'), scoop = p.l || (p.r && flatK), pour = p.r && !scoop, R = R0 * g.feel.size
+  const ca = Math.cos(me.aim), sa = Math.sin(me.aim), reach = 330, far = Math.min(reach, K.dist(wx, wy, me.x, me.y))
+  let hit = far, wall = false
+  if (!pour) { for (let s = 22; s < far; s += 7) if (at(me.x + ca * s, me.y + sa * s) > 0.5) { hit = s + 8; wall = true; break } }
+  else while (hit > 20 && at(me.x + ca * hit, me.y + sa * hit) > 0.5) { hit -= 6; wall = true }      // pouring goes where the hand points; inside the ground it backs out to the surface
+  if (scoop && flatK) { if (brush.flat === null) brush.flat = me.y + me.r - 2 } else brush.flat = null
+  brush.x = damp(brush.x, me.x + ca * (flatK ? far : hit), 26, dt); brush.y = damp(brush.y, me.y + sa * (flatK ? far : hit), 26, dt)
+  const nx = me.nx = me.x + ca * 34, ny = me.ny = me.y - 2 + sa * 34
+  let load = 0
+  brush.on = damp(brush.on, scoop ? 1 : pour && me.tank > 0 ? -0.7 : 0, 14, dt)
+  if (p.lp) { me.kick.kick(-90); A.hit({ f: 190, f2: 420, q: 0.8, g: 0.12, d: 0.11, type: 'lowpass' }) }
+  if (scoop) {
+    const was = me.tank, [got, stone] = dig(g, dt, brush.flat), rock = stone > got * 0.5; load = clamp(got * 6); me.tank = Math.min(1, me.tank + got * CELL); brush.bite = damp(brush.bite, load, 9, dt)
+    me.kick.to = -4 - load * 3 + rand(-1, 1) * load * 3; if (load > 0.12) rumble(g, rock ? 0.25 : 0.15)
+    if (got > 0.01 && A.limit('crunch', rock ? 62 : 58)) A.hit({ f: rock ? rand(850, 1700) : rand(360, 900), f2: 220, q: 1.2, g: 0.05 + load * 0.07, d: rand(0.03, 0.08), pan: (brush.x - me.x) / 600 })
+    if ((brush.crumb -= dt) < 0) { brush.crumb = 0.1; crumble() }
+    // a full tank: the rest flies over the shoulder
+    if (me.tank >= 1 && got > 0.01) { if (was < 1 && me.fullT <= 0) { me.fullT = 14; g.say(`The tank is full. Pour some out with ${g.right()}.`) } if (Math.random() < 0.35 && bits.length < 620) bits.push({ x: me.x - me.face * 16, y: me.y - 24, vx: -me.face * rand(40, 190), vy: rand(-330, -190), c: K.pick(rock ? STONE : SOIL), r: rand(2, 4.8), t: 0, m: 3 }) }
+  } else { me.kick.to = 0; if (brush.bite > 0.15) { me.bulge.kick(1.6); A.tone({ f: 130 + me.tank * 90, f2: 82, g: 0.1, d: 0.11 }) } brush.bite = 0 }
+  me.fullT -= dt
+  if (brush.flat !== null) for (let i = -5; i <= 5; i++) { const X = brush.x + i * 8 * g.feel.size; if (me.tank > 0 && at(X, brush.flat + 9) < 0.5) me.tank = Math.max(0, me.tank - splat(X, brush.flat + 13, 13, 22 * dt, 9, true) * CELL) }
+  if (pour) {
+    if (me.tank > 0.0004) {
+      me.kick.to = 5
+      // pouring at your own feet lifts you up
+      const under = sa > 0.9 && wall && hit < 60 && at(me.x, me.y - me.r - 14) < 0.5
+      let s = 34; while (s > 10 && at(me.x + ca * s, me.y - 2 + sa * s) > 0.45) s -= 6
+      const ox = me.x + ca * s, oy = me.y - 2 + sa * s
+      brush.acc += dt * 150 * g.feel.power
+      while (brush.acc > 1) {
+        brush.acc--; const c = Math.min(me.tank, CELL); me.tank -= c
+        const a = rand(TAU), q = Math.sqrt(Math.random()) * R * 0.62; let tx = brush.x + Math.cos(a) * q, ty = brush.y + Math.sin(a) * q
+        if (under) { ty = 0; for (let n = 0; n < 4; n++) { const X = me.x + rand(-56, 56); let Y = me.y + me.r - 2; while (Y < me.y + 150 && at(X, Y) < 0.5) Y += 8; if (Y > ty) { tx = X; ty = Y } } }     // the lowest spot first, so a broad mound rises
+        const T = Math.max(0.05, K.dist(tx, ty, ox, oy) / rand(620, 860))
+        bits.push({ x: ox, y: oy, vx: (tx - ox) / T, vy: (ty - oy) / T - 200 * T, c: K.pick(SOIL), r: rand(2, 4.8), t: 0, m: 2, T, n: c, under })
+      }
+      // plants you swallowed come back out with the soil
+      if (me.seeds.length && (me.seedT -= dt) < 0) { me.seedT = 0.55; const o = me.seeds.shift(), T = Math.max(0.2, hit / 520); items.push({ ...o, x: ox, y: oy - 6, vx: (brush.x - ox) / T, vy: (brush.y - oy) / T - 450 * T, a: 0, va: rand(-3, 3), rest: 0, k: 0.35, free: 0, thrown: 1 }); A.tone({ f: 420, f2: 260, g: 0.08, d: 0.09 }) }
+    } else if (p.rp) { A.tone({ f: 150, f2: 110, g: 0.1, d: 0.12 }); g.say('The tank is empty. Scoop up some soil first.') }
+  }
+  vac.set(scoop ? 0.05 + load * 0.07 : pour && me.tank > 0.0004 ? 0.045 : 0, scoop ? 520 + load * 420 + me.tank * 200 : 330); jetS.set(me.jet > 0.1 ? me.jet * 0.12 : 0)
+
+  // soil in the air: spirals into the nozzle, or flies out and becomes ground again
+  comboT -= dt; if (comboT < 0) combo = 0
+  for (let i = bits.length - 1; i >= 0; i--) {
+    const b = bits[i]; b.t += dt
+    if (b.m === 1) {
+      if (scoop) {
+        const dx = nx - b.x, dy = ny - b.y, l = Math.hypot(dx, dy) || 1, pull = 900 + 260000 / (l + 70)
+        b.vx += (dx / l * pull - dy / l * b.spin * Math.min(1000, l * 6)) * dt; b.vy += (dy / l * pull + dx / l * b.spin * Math.min(1000, l * 6)) * dt
+        b.vx *= Math.exp(-3.6 * dt); b.vy *= Math.exp(-3.6 * dt)
+        if (l < 20) { bits.splice(i, 1); me.bulge.kick(0.5); if (++eaten % 5 === 0 && A.limit('tick', 34)) A.hit({ f: 1300 + me.tank * 1300 + rand(200), q: 5, g: 0.07, d: 0.025 }); continue }
+      } else { b.vy += 900 * dt; if (at(b.x, b.y) > 0.5) { bits.splice(i, 1); continue } }
+    } else if (b.m === 3) { b.vy += 900 * dt; if (at(b.x, b.y) > 0.5) { if (Math.random() < 0.3) puff(b.x, b.y, rand(-30, 30), rand(-30, 0), rand(3, 6), b.c, 0.3); bits.splice(i, 1); continue } }
+    else {
+      // poured soil sticks to ground it touches, and to ground next to the ring; in open air it falls
+      const inside = b.t > b.T - 0.045 && at(b.x, b.y) > 0.5, there = b.t >= b.T; b.vy += (there ? 900 : 400) * dt
+      if (inside || (there && !b.miss)) {
+        if (inside || near(b.x, b.y, 24)) {
+          const [ax, ay] = inside ? grad(b.x, b.y) : [0, 0], n = splat(b.x - ax * 6, b.y - ay * 6, 19, 0.5, b.n / CELL, b.under); me.tank = Math.min(1, me.tank + b.n - n * CELL)
+          if (n > 0 && Math.random() < 0.2) puff(b.x, b.y, rand(-30, 30), rand(-40, 0), rand(3, 7), b.c, 0.35)
+          if (n > 0 && A.limit('plop', 62)) A.hit({ f: rand(300, 560), f2: 150, q: 0.8, g: 0.09, d: 0.075, pan: (b.x - me.x) / 600 })
+          bits.splice(i, 1); continue
+        }
+        b.miss = 1; b.vx *= 0.12; b.vy *= 0.12
+      }
+    }
+    b.x += b.vx * dt; b.y += b.vy * dt; if (b.t > 4) { if (b.m === 2) me.tank = Math.min(1, me.tank + b.n); bits.splice(i, 1) }
+  }
+
+  // gems, flowers, trees: held by the soil around them, free once it is gone
+  for (let i = items.length - 1; i >= 0; i--) {
+    const o = items[i]; if (Math.abs(o.x - me.x) > 1300) continue
+    const isGem = o.kind === 'gem', base = isGem ? at(o.x, o.y) : at(o.x, o.y + 7)
+    o.k = damp(o.k, o.rest ? 1 : o.kind === 'tree' ? 0.5 : 0.85, 9, dt)
+    if (o.rest && base < (isGem ? 0.42 : 0.48)) { o.rest = 0; o.free = 0; o.thrown = 0; o.va = rand(-4, 4); o.vy = -60; if (isGem) { A.tone({ f: 900, f2: 1300, g: 0.05, d: 0.09 }); for (let q = 0; q < 5; q++) puff(o.x, o.y, rand(-70, 70), rand(-70, 70), 4, K.rgb(o.hue), 0.35) } }
+    if (o.rest) { if (!isGem && at(o.x, o.y - 7) > 0.5) o.y -= 90 * dt; continue }                  // soil poured over a plant: it grows through
+    const dx = nx - o.x, dy = ny - o.y, l = Math.hypot(dx, dy) || 1
+    o.free += dt
+    const pulled = (scoop && l < 300 && (dx * -ca + dy * -sa) / l > 0.55) || (isGem && l < 56)
+    if (pulled) { const f = 900 + 160000 / (l + 40); o.vx += dx / l * f * dt; o.vy += dy / l * f * dt; o.vx *= Math.exp(-3 * dt); o.vy *= Math.exp(-3 * dt); o.va += dt * 14; if (!isGem) o.k = Math.min(o.k, clamp(l / 150, 0.2, 1)) }
+    else {
+      o.vy += 900 * dt
+      if (at(o.x, o.y + 7) > 0.5) {
+        const [ax, ay] = grad(o.x, o.y + 7), vn = o.vx * ax + o.vy * ay; if (vn > 0) { if (vn > 160 && isGem && A.limit('clink', 60)) A.tone({ f: rand(1200, 1700), g: clamp(vn / 9000, 0, 0.05), d: 0.06 }); const e = isGem ? 1.4 : 1.1; o.vx -= vn * ax * e; o.vy -= vn * ay * e }
+        o.x -= ax * 1.5; o.y -= ay * 1.5; o.vx *= 1 - 5 * dt; o.va *= 1 - 5 * dt
+        if (!isGem) { o.a = K.angle(0, o.a) * Math.exp(-12 * dt); o.va = 0; if (ay > 0.5 && (o.thrown || o.free > 0.5) && Math.hypot(o.vx, o.vy) < 90) { o.rest = 1; o.a = 0; o.y += 4; o.k = 0.5; for (let q = 0; q < 5; q++) puff(o.x, o.y + 6, rand(-60, 60), rand(-40, 0), rand(3, 6), [190, 150, 120], 0.35); A.hit({ f: 500, f2: 200, g: 0.08, d: 0.06 }) } }
+      }
+    }
+    o.x += o.vx * dt; o.y += o.vy * dt; o.a += o.va * dt
+    if (l < 26 && (pulled || isGem)) {
+      items.splice(i, 1); me.bulge.kick(2.6); me.sq.kick(1.6)
+      if (isGem) { found++; A.pluck(Math.min(combo++, 9), { base: 330 }); comboT = 1.3; for (let q = 0; q < 10; q++) { const a = rand(TAU), s = rand(60, 210); puff(nx, ny, Math.cos(a) * s, Math.sin(a) * s, rand(2, 5), K.rgb(o.hue), 0.4) } } else { me.seeds.push({ kind: o.kind, s: o.s, hue: o.hue, sway: o.sway }); A.tone({ f: 260, f2: 520, g: 0.11, d: 0.09 }) }
+    }
+  }
+  for (let i = puffs.length - 1; i >= 0; i--) { const q = puffs[i]; q.t += dt; q.x += q.vx * dt; q.y += q.vy * dt; q.vx *= 1 - 3 * dt; q.vy *= 1 - 3 * dt; if (q.t > q.life) puffs.splice(i, 1) }
+  // grass creeps back from the grass next to it, only where daylight falls (blue: the lamp has little of it)
+  const gx0 = clamp((me.x / CS | 0) - 110, 7, W - 230)
+  for (let i = 0; i < 22; i++) {
+    const x = gx0 + K.randi(0, 220), y = K.randi(4, 130), k = y * W + x; if (d[k] < 0.5 || d[k - W * 2] > 0.45 || hard[k] > 0.4 || grass[k] >= 1 || L.l[(((y / 4) | 0) * LW + ((x / 4) | 0)) * 3 + 2] < 0.67) continue
+    let nb = Math.random() < 0.02 ? 1 : 0; for (let j = -3; j < 4 && !nb; j++) if (grass[k + j * W - 2] > 0.3 || grass[k + j * W + 2] > 0.3) nb = 1
+    if (nb) for (let j = -2; j < 3; j++) for (let m = -1; m < 2; m++) { const q = k + j * W + m; grass[q] = Math.min(1, grass[q] + 0.3); put(q); touch(y + j) }
+  }
+  // scarf
+  const s0 = me.scarf[0]; s0.x = me.x - me.face * 4; s0.y = me.y - 1
+  for (let i = 1; i < me.scarf.length; i++) { const s = me.scarf[i], vx = (s.x - s.px) * 0.96, vy = (s.y - s.py) * 0.96; s.px = s.x; s.py = s.y; s.x += vx + (K.noise(g.t * 2, i * 0.3) * 40 - me.face * 26) * dt * dt * 60; s.y += vy + 420 * dt * dt }
+  for (let i = 1; i < me.scarf.length; i++) { const a = me.scarf[i - 1], b = me.scarf[i], dx = b.x - a.x, dy = b.y - a.y, l = Math.hypot(dx, dy) || 1, f = (l - 4.6) / l; b.x -= dx * f; b.y -= dy * f }
+  // camera leans towards the hand
+  zoom = Math.max(g.h / VIEW, g.w / (W * CS - 80)); const vw = g.w / zoom, vh = g.h / zoom
+  cam.x = damp(cam.x, clamp(me.x + (wx - me.x) * 0.14 - vw / 2, 40, W * CS - 40 - vw), 5, dt); cam.y = damp(cam.y, Math.min(me.y + (wy - me.y) * 0.14 - vh * 0.53, H * CS + 70 - vh), 5, dt)
+}
+
+function light(g) {
+  for (let y = 0; y < LH; y++) for (let x = 0; x < LW; x++) { const k = (y * 4 + 2) * W + x * 4 + 2, v = (d[k] + d[k - 1 - W] + d[k + 1]) / 3; L.t[y * LW + x] = v > 0.5 ? 0.76 : 0.945 }
+  L.clear()
+  for (let x = 0; x < LW; x++) for (let y = 0; y < LH; y++) { if (d[(y * 4 + 2) * W + x * 4 + 2] > 0.5 || orig[(y * 4 + 2) * W + x * 4 + 2] > 160) break; L.add(x, y, 0.98, 0.94, 0.88) }
+  L.add(me.x / CS / 4, me.y / CS / 4, 1.0, 0.8, 0.56)
+  const c = brush.on > 0.2; if (c) L.add(brush.x / CS / 4, brush.y / CS / 4, 0.75, 0.55, 0.36)
+  for (const o of items) if (o.kind === 'gem' && Math.abs(o.x - me.x) < 1100) { const [r, gg, b] = K.rgb(o.hue); L.add(o.x / CS / 4, o.y / CS / 4, r / 560, gg / 560, b / 560) }
+  L.run(2); for (let i = 0; i < L.n * 3; i++) L.l[i] = Math.max(L.l[i], 0.25); texS(0, LH, L.bytes(200))
+}
+
+function render(ctx, g) {
+  if (g.frame % 2) light(g)
+  if (dy1 > dy0) { texG(dy0, dy1); dy0 = H; dy1 = 0 }
+  const cx = cam.x + g.sx / zoom, cy = cam.y + g.sy / zoom
+  sh.draw({ cam: [cx, cy], view: [g.w / zoom, g.h / zoom], world: [W * CS, H * CS], t: g.t, br: [brush.x, brush.y, brush.on, 46 * g.feel.size], })
+  ctx.clearRect(0, 0, g.w, g.h); ctx.save(); ctx.scale(zoom, zoom); ctx.translate(-cx, -cy)
+  const vw = g.w / zoom
+  for (const o of items) { if (o.x < cx - 60 || o.x > cx + vw + 60) continue; drawItem(ctx, o, g) }
+  for (const q of puffs) { const k = q.t / q.life; ctx.fillStyle = K.css(q.c, (1 - k) * 0.5); ctx.beginPath(); ctx.arc(q.x, q.y, q.r * (1 + k * 1.4), 0, TAU); ctx.fill() }
+  // cone of pull
+  const nx = me.x + Math.cos(me.aim) * 34, ny = me.y - 2 + Math.sin(me.aim) * 34
+  if (brush.on > 0.05) for (let i = 0; i < 9; i++) { const f = 1 - ((g.t * 2.2 + i / 9) % 1), a = i * 2.4 + g.t * 7, r = 44 * g.feel.size * f, X = lerp(nx, brush.x, f) + Math.cos(a) * r, Y = lerp(ny, brush.y, f) + Math.sin(a) * r; ctx.strokeStyle = `rgba(255,236,200,${0.34 * brush.on * Math.sin(f * Math.PI)})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(lerp(nx, brush.x, f), lerp(ny, brush.y, f), Math.max(2, r), a, a + 1.1); ctx.stroke() }
+  for (const b of bits) { ctx.fillStyle = K.css(b.c); ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TAU); ctx.fill() }
+  drawMe(ctx, g)
+  // cursor: the brush you are about to use
+  const wx = g.p.x / zoom + cam.x, wy = g.p.y / zoom + cam.y, R = 46 * g.feel.size
+  ctx.strokeStyle = 'rgba(255,244,220,.75)'; ctx.lineWidth = 2; ctx.setLineDash([9, 8]); ctx.lineDashOffset = -g.t * 24 * (g.p.r ? -1 : 1)
+  if (g.key('KeyF')) { const y = brush.flat ?? me.y + me.r - 2; ctx.beginPath(); ctx.moveTo(brush.x - 90, y); ctx.lineTo(brush.x + 90, y); ctx.stroke() } else { ctx.beginPath(); ctx.arc(brush.x, brush.y, R * (1 - 0.1 * Math.abs(brush.on)), 0, TAU); ctx.stroke() }
+  ctx.setLineDash([]); ctx.fillStyle = '#fff4dc'; ctx.beginPath(); ctx.arc(wx, wy, 3, 0, TAU); ctx.fill()
+  ctx.restore()
+}
+function drawItem(ctx, o, g) {
+  ctx.save(); ctx.translate(o.x, o.y); ctx.rotate(o.a + (o.kind !== 'gem' && o.rest ? Math.sin(g.t * 1.6 + o.sway) * 0.05 : 0)); ctx.scale(o.s * (o.kind === 'gem' ? 1 : o.k), o.s * (o.kind === 'gem' ? 1 : o.k))
+  if (o.kind === 'gem') {
+    const dim = o.rest ? 0.55 + 0.25 * Math.sin(g.t * 2 + o.sway) : 1; ctx.restore(); K.stamp(ctx, o.hue, o.x, o.y, 26 * o.s, 0.3 * dim); ctx.save(); ctx.translate(o.x, o.y); ctx.rotate(o.a); ctx.scale(o.s, o.s)
+    ctx.fillStyle = o.hue; ctx.beginPath(); ctx.moveTo(0, -8); ctx.lineTo(6, -2); ctx.lineTo(4, 7); ctx.lineTo(-4, 7); ctx.lineTo(-6, -2); ctx.fill()
+    ctx.fillStyle = '#ffffff99'; ctx.beginPath(); ctx.moveTo(0, -8); ctx.lineTo(-6, -2); ctx.lineTo(-1, 0); ctx.fill(); ctx.fillStyle = '#0000002a'; ctx.beginPath(); ctx.moveTo(4, 7); ctx.lineTo(6, -2); ctx.lineTo(1, 0); ctx.fill()
+  } else if (o.kind === 'tree') {
+    ctx.strokeStyle = '#5b3a2a'; ctx.lineWidth = 8; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(0, 6); ctx.quadraticCurveTo(4, -28, 0, -62); ctx.stroke(); ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(2, -34); ctx.lineTo(18, -52); ctx.stroke()
+    for (const [x, y, r, c] of [[0, -84, 30, '#47743f'], [-21, -66, 21, '#3b6539'], [22, -66, 23, '#3f6b3b'], [6, -98, 20, '#6f9a49'], [-10, -90, 14, '#86ad52']]) { ctx.fillStyle = c; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill() }
+  } else if (o.kind === 'shroom') {
+    ctx.fillStyle = '#efdcc0'; ctx.beginPath(); ctx.roundRect(-3.5, -13, 7, 16, 3); ctx.fill(); ctx.fillStyle = '#d9654f'; ctx.beginPath(); ctx.ellipse(0, -13, 12, 9, 0, Math.PI, TAU); ctx.fill(); ctx.fillStyle = '#ffeedd'; for (const [x, y, r] of [[-5, -16, 2], [2, -19, 2.3], [7, -15, 1.6]]) { ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill() }
+  } else {
+    ctx.strokeStyle = '#577a35'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(0, 4); ctx.quadraticCurveTo(2, -8, 0, -17); ctx.stroke(); ctx.fillStyle = o.hue; for (let i = 0; i < 5; i++) { const a = i / 5 * TAU; ctx.beginPath(); ctx.arc(Math.cos(a) * 4, -18 + Math.sin(a) * 4, 3, 0, TAU); ctx.fill() } ctx.fillStyle = '#7a4a1e'; ctx.beginPath(); ctx.arc(0, -18, 2.3, 0, TAU); ctx.fill()
+  }
+  ctx.restore()
+}
+function drawMe(ctx, g) {
+  const f = me.face, s = clamp(me.sq.x * 0.09, -0.3, 0.3), run = Math.sin(me.walk * Math.PI), air = me.ground <= 0
+  // scarf behind the body
+  ctx.strokeStyle = '#e2573f'; ctx.lineWidth = 6; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath(); me.scarf.forEach((q, i) => i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y)); ctx.stroke()
+  ctx.save(); ctx.translate(me.x, me.y + 17); ctx.scale(1 - s, 1 + s)
+  if (me.jet > 0.05) { K.stamp(ctx, '#ffb65c', -f * 12, 4, 30 * me.jet, 0.8); ctx.fillStyle = '#ffe9bd'; ctx.beginPath(); ctx.moveTo(-f * 12 - 5, -6); ctx.lineTo(-f * 12 + rand(-2, 2), 8 + rand(14) * me.jet); ctx.lineTo(-f * 12 + 5, -6); ctx.fill() }
+  ctx.fillStyle = '#c9b79f'; for (const k of [-1, 1]) { const lift = me.ground > 0 && Math.abs(me.vx) > 20 ? Math.max(0, run * k) * 6 : air ? 3 : 0; ctx.beginPath(); ctx.roundRect(k * 6 - 5 + (air ? -f * 2 : run * k * 3 * f), -10 - lift, 10, 11, 4); ctx.fill() }
+  // the tank fills with what you dug
+  const b = 1 + me.bulge.x * 0.05; ctx.save(); ctx.translate(-f * 16, -22); ctx.scale(b, 2 - b)
+  ctx.fillStyle = '#6d5a4c'; ctx.beginPath(); ctx.roundRect(-9, -15, 18, 28, 7); ctx.fill(); ctx.fillStyle = '#2c211c'; ctx.beginPath(); ctx.roundRect(-6, -12, 12, 22, 4); ctx.fill()
+  ctx.save(); ctx.clip(); const h = 22 * me.tank; ctx.fillStyle = '#b57646'; ctx.fillRect(-7, 10 - h, 14, h + 1); ctx.fillStyle = '#e0a468'; ctx.fillRect(-7, 10 - h, 14, 2); ctx.restore(); ctx.fillStyle = '#ffffff40'; ctx.fillRect(-4, -9, 2, 15); ctx.restore()
+  // body and helmet
+  ctx.fillStyle = '#f2e6d2'; ctx.beginPath(); ctx.roundRect(-14, -30, 28, 25, 10); ctx.fill(); ctx.fillStyle = '#dccbb0'; ctx.beginPath(); ctx.roundRect(-14, -14, 28, 9, [0, 0, 10, 10]); ctx.fill()
+  const tilt = Math.sin(me.aim) * 0.24 * f; ctx.translate(0, -34); ctx.rotate(tilt)
+  ctx.fillStyle = '#fbf3e4'; ctx.beginPath(); ctx.arc(0, 0, 16, 0, TAU); ctx.fill(); ctx.fillStyle = '#e2573f'; ctx.fillRect(-13, 11, 26, 6)
+  ctx.fillStyle = '#2b3a4a'; ctx.beginPath(); ctx.ellipse(f * 4, 0, 11, 10, 0, 0, TAU); ctx.fill(); ctx.fillStyle = '#ffd9a0'; const blink = (g.t % 3.7) < 0.12 ? 0.15 : 1; ctx.beginPath(); ctx.ellipse(f * 2, 0, 1.9, 3 * blink, 0, 0, TAU); ctx.ellipse(f * 9, 0, 1.9, 3 * blink, 0, 0, TAU); ctx.fill(); ctx.fillStyle = '#ffffff66'; ctx.beginPath(); ctx.ellipse(f * 8, -5, 3, 1.6, f * 0.5, 0, TAU); ctx.fill()
+  ctx.restore()
+  // nozzle
+  ctx.save(); ctx.translate(me.x, me.y - 2); ctx.rotate(me.aim); const k = me.kick.x; ctx.translate(k, 0); if (g.p.l) ctx.translate(rand(-0.8, 0.8), rand(-0.8, 0.8))
+  ctx.fillStyle = '#5a4b46'; ctx.beginPath(); ctx.roundRect(2, -5, 22, 10, 4); ctx.fill(); ctx.fillStyle = '#e8a13c'; ctx.beginPath(); ctx.moveTo(20, -6); ctx.lineTo(36, -11); ctx.lineTo(36, 11); ctx.lineTo(20, 6); ctx.fill(); ctx.fillStyle = '#3a2a20'; ctx.beginPath(); ctx.ellipse(36, 0, 4, 11, 0, 0, TAU); ctx.fill()
+  ctx.fillStyle = '#f2e6d2'; ctx.beginPath(); ctx.arc(8, 5, 5.5, 0, TAU); ctx.fill(); ctx.restore()
+}
+const bot = { dir: 1 }
+K.start({
+  id: '01-scoop', title: 'Scoop', line: 'Vacuum the ground away, then pour it back wherever you like.', gl: true, glScale: 0.85,
+  keys: [['A D', 'walk'], ['Space', 'jump, hold to fly'], ['Left mouse', 'scoop'], ['Right mouse', 'pour'], ['F + mouse', 'make it flat']],
+  feel: [{ key: 'size', label: 'Nozzle size', min: 0.5, max: 2.2, value: 1 }, { key: 'power', label: 'Pull strength', min: 0.4, max: 3, value: 1 }, { key: 'shake', label: 'Shake', min: 0, max: 3, value: 1 }],
+  init, update, render,
+  async bot(b, g) {
+    const top = (x) => { let y = 0; while (y < H * CS - 60 && at(x, y) < 0.5) y += 6; return y }
+    const aim = async (x, y, ms, even) => { const x0 = g.p.x / zoom + cam.x, y0 = g.p.y / zoom + cam.y, n = Math.max(1, Math.round(ms / 20)); for (let i = 1; i <= n; i++) { const e = even ? i / n : K.smooth(0, 1, i / n); await b.to((lerp(x0, x, e) - cam.x) * zoom / g.w, (lerp(y0, y, e) - cam.y) * zoom / g.h, 16) } }
+    if (me.x > W * CS - 700) bot.dir = -1; if (me.x < 700) bot.dir = 1
+    const s = bot.dir || 1, x0 = me.x, y0 = me.y
+    const X = [150, 200, 250, 295], y = X.map((x) => top(x0 + s * x)), spot = (i, d, ms) => aim(x0 + s * X[i], clamp(y[i] + d, y0 - 60, y0 + 190), ms)
+    await spot(0, 30, 260); b.down(); for (const [i, d, ms] of [[0, 45, 260], [1, 45, 340], [2, 45, 340], [3, 30, 300], [2, 90, 420], [1, 90, 420], [0, 70, 300]]) await spot(i, d, ms)
+    b.up(); await b.wait(140); await aim(x0 + s * 96, y[0] + 14, 200); b.down('r'); await aim(x0 + s * 325, clamp(top(x0 + s * 340) + 14, y0 - 70, y0 + 90), 2900, true); b.up('r')
+    const key = s > 0 ? 'KeyD' : 'KeyA'; b.key(key); aim(x0 + s * 560, y0 - 20, 700)
+    let last = me.x, still = 0
+    for (let i = 0; i < 90 && (me.x - x0) * s < 400; i++) { await b.wait(50); still = (me.x - last) * s < 4 ? still + 1 : 0; last = me.x; if (still > 14) { await aim(me.x + s * 60, me.y - 80, 160); b.down(); await b.wait(700); b.up(); still = 4 } else if (still > 3) b.key('Space'); else if (me.y < top(me.x + s * 50) - 70) b.unkey('Space') }
+    b.key('Space'); await b.wait(360); b.unkey('Space'); await b.wait(240); b.unkey(key); await b.wait(420)
+  },
+})
+</script></body></html>

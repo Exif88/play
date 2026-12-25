@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Delta · Ten small worlds</title><meta name="description" content="Shape the land by hand. Rivers and green follow."><meta name="theme-color" content="#15110f"><link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="kit.css"></head><body>
+<script src="kit.js"></script>
+<script>
+'use strict'
+const { clamp, lerp, damp, rand, randi, TAU, audio: A } = K
+// land as a height map, water as real flowing volume between the cells
+const W = 336, H = 200, N = W * H, SEA = 0.2
+const arr = () => new Float32Array(N)
+const h = arr(), w = arr(), fl = arr(), fr = arr(), fu = arr(), fd = arr(), vx = arr(), vy = arr(), m = arr(), foam = arr(), fresh = arr()
+const plain = arr(), born = arr(), made = arr(), firm = arr().fill(1), thirst = arr()   // land before the rivers cut in, land as it was, land as the hand left it, where a house keeps the ground, how fast a bank dries
+const T = new Float32Array(N * 4), F = new Float32Array(N * 4)
+let soak = 0, sh, tT, tF, S = 5, ox = 0, oy = 0, heard = 0, rushing = 0, river, digS, rushS, green = 0, sailing = 0, hand = 0
+const springs = [[72, 20], [170, 18], [266, 21]], plants = [], dirt = [], rings = [], mills = [], boats = [], rivers = []
+const MILLS = [[27, 98], [119, 112], [221, 95], [311, 111]]
+const I = (x, y) => y * W + x
+const at = (a, x, y) => { x = clamp(x, 0, W - 1.001); y = clamp(y, 0, H - 1.001); const i = x | 0, j = y | 0, u = x - i, v = y - j, k = j * W + i; return (a[k] * (1 - u) + a[k + 1] * u) * (1 - v) + (a[k + W] * (1 - u) + a[k + W + 1] * u) * v }
+const brush = { x: W / 2, y: H / 2, on: 0, r: 11, bed: 0 }
+
+const FRAG = `
+uniform sampler2D A,B;uniform vec2 res,off,size;uniform float t,sea;uniform vec4 br;uniform vec2 shk;
+float HT(vec2 p){return texture(A,p).r;}
+float SF(vec2 p){vec4 a=texture(A,p);return a.r+max(a.g,0.);}
+const mat2 R=mat2(.8,.6,-.6,.8);
+void main(){
+  vec2 u=(v*size-off)/res+shk,M=vec2(${W}.,${H}.),px=1./M,g=u*M;
+  vec4 a=texture(A,u),b=texture(B,u);float ht=a.r,wd=a.g,ms=a.b,fo=a.a;
+  vec2 e=px*1.15;vec3 n=normalize(vec3(HT(u-vec2(e.x,0))-HT(u+vec2(e.x,0)),HT(u-vec2(0,e.y))-HT(u+vec2(0,e.y)),.074));
+  vec3 L=normalize(vec3(-.52,-.50,.80));
+  // long soft shadows from the low sun
+  float sd=1.;float jit=h21(v*1231.);for(int i=1;i<13;i++){float k=(float(i)+jit-.5)*.0052;vec2 q=u+vec2(L.x*.6,L.y)*k;float d=HT(q)-(ht+max(wd,0.)*.5)-k*1.7;sd=min(sd,1.-smoothstep(0.,.05,d));}
+  float slope=1.-n.z,dug=b.a;
+  // washes of paint: broad, soft, never a grid
+  vec2 r=R*g;float big=fbm(r*.045+3.),mid=fbm(r*.16),fine=fbm(R*r*.55),grain=h21(floor(v*size));
+  vec3 dry=mix(vec3(.90,.73,.49),vec3(.97,.85,.62),smoothstep(.25,.7,big));dry=mix(dry,vec3(.84,.64,.42),smoothstep(.50,.78,mid)*.35);
+  vec3 sand=mix(vec3(.98,.89,.70),vec3(1.,.95,.80),mid);
+  vec3 grs=mix(vec3(.50,.68,.34),vec3(.70,.80,.42),smoothstep(.25,.7,mid));grs=mix(grs,vec3(.38,.60,.34),smoothstep(.72,1.,ms+.2*(big-.5))*.55);
+  vec3 rk=mix(vec3(.66,.60,.62),vec3(.82,.76,.74),mid);
+  vec3 soil=mix(vec3(.60,.40,.28),vec3(.74,.52,.36),fine);
+  vec3 c=mix(dry,sand,smoothstep(sea+.050,sea+.012,ht+.03*(mid-.5)));
+  float gm=ms+.30*(mid-.5)+.22*(fine-.5),gk=smoothstep(.25,.33,gm)*smoothstep(sea+.010,sea+.030,ht+.02*(fine-.5));
+  c=mix(c,grs,gk);c*=1.-.13*smoothstep(.22,.27,gm)*smoothstep(.37,.29,gm)*step(sea+.02,ht);            // the pigment gathers at the edge of a wash
+  float hi=smoothstep(.70,.78,ht+.10*(mid-.5)),sn=smoothstep(.87,.905,ht+.10*(mid-.5)-slope*.12);
+  c=mix(c,rk,hi*(1.-gk*.75));c=mix(c,vec3(.985,.985,1.),sn);
+  float bank=smoothstep(.10,.30,slope)*smoothstep(.015,.05,dug);c=mix(c,soil,max(clamp(b.b*1.3,0.,1.)*.9,bank*.8));
+  c*=1.-.16*smoothstep(.55,1.,ms)*smoothstep(.02,-.004,wd)*step(-.03,wd)*(1.-gk);
+  float ct=abs(fract(ht*20.)-.5);c*=1.-.10*smoothstep(.462,.495,ct)*(1.-smoothstep(.10,.25,slope))*(1.-sn);     // quiet contour lines, like a map
+  c*=.975+.05*grain;c*=.95+.10*fine;
+  // painted light: the shade is violet, never black
+  float li=dot(n,L)/L.z;float k=clamp(.52+(li-1.)*.95,0.,1.15)*mix(.45,1.,sd);
+  vec3 col=c*mix(vec3(.60,.55,.66),vec3(1.24,1.19,1.08),k);
+  // water: the shore is where its surface meets the land, so it is smooth between the cells too
+  float wm=smoothstep(.0010,.0055,wd);col*=1.-.30*smoothstep(-.012,.0005,wd)*(1.-wm);
+  if(wm>0.){
+    float open=smoothstep(sea-.01,sea-.05,ht);float dp=max(wd,0.),dc=dp*mix(2.6,1.,open)+.012*(1.-open);vec2 fv=b.rg;float sp=length(fv);float ph=fract(t*.5),ph2=fract(t*.5+.5);vec2 q=r*.30;vec2 fw=R*fv*3.2;
+    float r1=fbm(q-fw*ph+vec2(0.,t*.05)),r2=fbm(q+9.-fw*ph2+vec2(t*.04,0.)),rp=mix(r1,r2,abs(ph*2.-1.));
+    vec3 wc=mix(vec3(.60,.87,.80),vec3(.30,.68,.74),smoothstep(0.,.035,dc));wc=mix(wc,vec3(.17,.49,.66),smoothstep(.03,.15,dc+.03*(big-.5)));
+    vec2 wn=vec2(SF(u-vec2(e.x,0))-SF(u+vec2(e.x,0)),SF(u-vec2(0,e.y))-SF(u+vec2(0,e.y)));
+    vec3 Nn=normalize(vec3(wn*1.1+(vec2(rp,r1)-.47)*.022*(1.+sp*2.),.06));
+    wc*=.80+.24*mix(.4,1.,sd)*clamp(dot(Nn,L)/L.z,.6,1.3);wc*=.965+.07*smoothstep(.35,.65,rp);
+    wc+=vec3(1.,.96,.86)*pow(max(0.,dot(reflect(-L,Nn),vec3(0,0,1))),30.)*.22*sd;
+    // rings along the coast, as on an old sea chart
+    float d2=dp+.012*(mid-.5),wv=t*.05;float rg=smoothstep(.40,.47,abs(fract(d2*24.-wv)-.5))*smoothstep(.135,.03,d2)*open;
+    float glint=smoothstep(.60,.66,fbm(vec2(r.x*.10,r.y*.34)+vec2(t*.06,t*.02)))*open*smoothstep(.10,.16,dp)*.16;
+    float streak=smoothstep(.50,.66,rp)*smoothstep(.05,.30,sp)*.26*(1.-open);
+    float edge=smoothstep(.0085,.0015,dp)*mix(.20,.62,open);float fm=clamp(fo*1.3*smoothstep(.30,.60,rp+fo*.28)+edge+streak,0.,1.);
+    wc=mix(wc,vec3(.985,1.,.985),clamp(fm+rg*.42+glint,0.,.94));wc*=.985+.03*grain;
+    col=mix(col,wc,wm*(.80+.20*smoothstep(0.,.03,dp)));
+  }
+  float q=length((u-br.xy)*M)/br.w;col+=vec3(1.,.88,.62)*.13*abs(br.z)*smoothstep(1.,.2,q);
+  col=mix(col,col*vec3(.90,.84,.80),smoothstep(.35,.95,length((v-.5)*vec2(1.,.92))*1.25));O=vec4(col,1);}`
+
+// a river is a line of points that only ever goes down; the valley opens around it
+function carveRiver(pts, D, B) {
+  let bed = pts[0].bed ?? 9
+  for (const p of pts) {
+    if (p.x < 1 || p.x > W - 2 || p.y > H - 2) continue
+    bed = Math.min(bed - 0.0007, at(born, p.x, p.y) - 0.045); p.bed = bed
+    const R = 24
+    for (let y = Math.max(0, p.y - R | 0); y <= Math.min(H - 1, p.y + R); y++) for (let x = Math.max(0, p.x - R | 0); x <= Math.min(W - 1, p.x + R); x++) { const i = I(x, y), q = Math.hypot(x - p.x, y - p.y), v = bed + (q < 4 ? 0.0019 * q * q : 0.0304 + (q - 4) * 0.0145); if (v < B[i]) { B[i] = v; D[i] = q } }
+  }
+}
+function land() {
+  const r = K.seeded(5)
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const u = x / W, v = y / H; let q = 0.90 - v * 0.74 + K.fbm(x * 0.0125, y * 0.0165, 2) * 0.34 + K.noise(x * 0.055, y * 0.06) * 0.022
+    q += K.smooth(0.26, 0, v) * (0.06 + 0.22 * Math.max(0, K.noise(x * 0.034 + 3, y * 0.05 + 8)))
+    q -= K.smooth(0.74, 0.97, v) * 0.2; q -= K.smooth(0.42, 0.5, Math.abs(u - 0.5)) * K.smooth(0.55, 1, v) * 0.12
+    born[I(x, y)] = clamp(q, 0.03, 1.04)
+  }
+  for (const [X, Y] of MILLS) { const c = at(born, X, Y); for (let y = -14; y < 15; y++) for (let x = -14; x < 15; x++) { const i = I(clamp(X + x, 0, W - 1), clamp(Y + y, 0, H - 1)); born[i] = lerp(c - y * 0.002, born[i], K.smooth(6, 14, Math.hypot(x, y))) } }
+  const D = arr().fill(99), B = arr().fill(9), line = (x0, y0, amp, f, ph, drift) => { const p = []; for (let y = y0; y < H - 2; y += 0.5) { const s = K.smooth(0, 26, y - y0); p.push({ x: x0 + s * (Math.sin(y * f + ph) - Math.sin(y0 * f + ph) * (1 - s)) * amp + (y - y0) * drift, y }) } return p }
+  const r1 = line(springs[0][0], springs[0][1], 15, 0.052, 0.4, 0.02), r2 = line(springs[1][0], springs[1][1], 17, 0.047, 2.2, -0.02), r3 = line(springs[2][0], springs[2][1], 14, 0.05, 4.2, -0.02)
+  const cut = r2.findIndex((p) => p.y >= 118); carveRiver(r1, D, B); carveRiver(r2.slice(0, cut + 1), D, B); carveRiver(r3, D, B)
+  plain.set(born)
+  // the middle river opens into a delta
+  for (const drift of [0.5, -0.46]) { const a = r2[cut], p = []; for (let y = a.y; y < H - 2; y += 0.5) p.push({ x: a.x + (y - a.y) * drift + Math.sin((y - a.y) * 0.1) * 4 * Math.sign(drift), y, bed: p.length ? undefined : a.bed }); carveRiver(p, D, B); if (drift > 0) r2.length = cut + 1, r2.push(...p) }
+  for (let i = 0; i < N; i++) { const k = 0.05, a = born[i], b = B[i], q = clamp(0.5 + (b - a) / (2 * k)); born[i] = clamp(lerp(b, a, q) - k * q * (1 - q), 0.03, 1.06); const deepSea = K.smooth(H - 16, H - 4, i / W | 0); born[i] = lerp(born[i], Math.min(born[i], 0.045), deepSea); h[i] = made[i] = born[i]; w[i] = Math.max(0, SEA - h[i]); if (D[i] < 4 && h[i] > SEA - 0.03) w[i] = Math.max(w[i], 0.026 - 0.0019 * D[i] * D[i]) }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) thirst[I(x, y)] = 0.056 + 0.036 * K.noise(x * 0.07 + 40, y * 0.07) + 0.016 * K.noise(x * 0.21, y * 0.21 + 9)
+  rivers.push(r1, r2, r3); return D
+}
+function init(g) {
+  K.seedNoise(91); const D = land()
+  for (const [x, y] of MILLS) { mills.push({ x, y, a: rand(TAU), v: 0, on: 0, drink: 0, houses: [], sq: new K.Spring(0, 220, 11) }); stand(x + 1, y - 1.5, 7, 5.4) }
+  for (let k = 0; k < 260; k++) step(true)                 // let the rivers settle before anybody looks
+  for (let i = 0; i < N; i++) if (D[i] > 9 && h[i] > SEA) w[i] = 0
+  for (let k = 0; k < 160; k++) { for (soak = 0; soak < 4; soak++) moisten(soak, 3) }
+  const seat = K.seeded(12)
+  for (let q = 0; q < 9000 && plants.length < 1700; q++) { const x = 3 + seat() * (W - 7), y = 3 + seat() * (H - 7), r = seat(); if (r < 0.3 && MILLS.some(([X, Y]) => Math.abs(X - x) < 11 && y - Y > -5 && y - Y < 12)) continue; if (plants.some((p) => Math.abs(p.x - x) < 2.7 && Math.abs(p.y - y) < 2.1)) continue; plants.push({ x, y, k: r < 0.13 ? 3 : r < 0.3 ? 2 : r < 0.52 ? 1 : 0, s: 0, v: 0, z: 0.75 + seat() * 0.5, n: seat() * 4 | 0, p: seat() * TAU, hold: 0 }) }
+  plants.sort((a, b) => a.y - b.y); for (const q of plants) if (wants(q)) q.s = 1
+  for (let i = 0; i < 6; i++) { const p = i < 3 && rivers[i].find((q) => q.y > [104, 46, 82][i]); boats.push({ x: p ? p.x : 0, y: p ? p.y : 0, vx: 0, vy: 0, f: 1, dead: p ? 0 : 0.5 + (i - 3) * 4, s: p ? 1 : 0, n: i, age: 0, stuck: 0 }) }
+  sh = K.shader(g.glc, FRAG); pack(); tT = sh.texture('A', W, H, 'rgba16f', T); tF = sh.texture('B', W, H, 'rgba16f', F)
+  river = A.loop({ type: 'bandpass', q: 0.5, f: 900 }); digS = A.loop({ type: 'lowpass', q: 0.8, f: 420 }); rushS = A.loop({ type: 'bandpass', q: 0.7, f: 620 })
+}
+// the ground under a house stays where it is
+function stand(X, Y, a, b) { for (let y = Math.max(0, Y - b * 2 | 0); y < Math.min(H, Y + b * 2); y++) for (let x = Math.max(0, X - a * 2 | 0); x < Math.min(W, X + a * 2); x++) { const i = I(x, y); firm[i] = Math.min(firm[i], K.smooth(0.95, 1.55, Math.hypot((x - X) / a, (y - Y) / b))) } }
+function pack() {
+  for (let i = 0, j = 0; i < N; i++, j += 4) {
+    let d = w[i]; if (d < 0.0024) { const a = i > 0 ? i - 1 : i, b = i < N - 1 ? i + 1 : i, c = i >= W ? i - W : i, e = i < N - W ? i + W : i; let s = -9; if (w[a] > 0.0024 && h[a] + w[a] > s) s = h[a] + w[a]; if (w[b] > 0.0024 && h[b] + w[b] > s) s = h[b] + w[b]; if (w[c] > 0.0024 && h[c] + w[c] > s) s = h[c] + w[c]; if (w[e] > 0.0024 && h[e] + w[e] > s) s = h[e] + w[e]; d = s < -1 ? -0.03 : Math.min(-0.0004, Math.max(-0.03, s - h[i])) }
+    T[j] = h[i]; T[j + 1] = d; T[j + 2] = m[i]; T[j + 3] = foam[i]; F[j] = vx[i]; F[j + 1] = vy[i]; F[j + 2] = fresh[i]; F[j + 3] = born[i] - h[i]
+  }
+}
+
+// virtual pipes: water is pushed from cell to cell by the difference in surface height
+function step(quick) {
+  const G = 0.17, DAMP = 0.993, carve = quick ? 0 : K.g.feel.carve ?? 1, pour = 0.0044 * (K.g ? K.g.feel.spring ?? 1 : 1)
+  for (const [x, y] of springs) for (let b = -1; b < 2; b++) for (let a = -1; a < 2; a++) w[I(x + a, y + b)] += pour
+  for (let y = 1; y < H - 1; y++) for (let x = 1, i = y * W + 1; x < W - 1; x++, i++) {
+    if (w[i] <= 0) { fl[i] = fr[i] = fu[i] = fd[i] = 0; continue } const s = h[i] + w[i]
+    let a = fl[i] * DAMP + G * (s - h[i - 1] - w[i - 1]), b = fr[i] * DAMP + G * (s - h[i + 1] - w[i + 1]), c = fu[i] * DAMP + G * (s - h[i - W] - w[i - W]), d = fd[i] * DAMP + G * (s - h[i + W] - w[i + W])
+    if (a < 0) a = 0; if (b < 0) b = 0; if (c < 0) c = 0; if (d < 0) d = 0; const t = a + b + c + d; if (t > w[i]) { const k = w[i] / t; a *= k; b *= k; c *= k; d *= k } fl[i] = a; fr[i] = b; fu[i] = c; fd[i] = d
+  }
+  for (let y = 1; y < H - 1; y++) for (let x = 1, i = y * W + 1; x < W - 1; x++, i++) {
+    const was = w[i], il = fr[i - 1], ir = fl[i + 1], iu = fd[i - W], id = fu[i + W]; let n = 0
+    // dry land is most of the map. What is left of a current there ends at 0, not at 1e-45: with numbers that small some chips are a hundred times slower
+    if ((was <= 0 && il === 0 && ir === 0 && iu === 0 && id === 0) || ((n = was + il + ir + iu + id - fl[i] - fr[i] - fu[i] - fd[i]) <= 0.00016 && was <= 0)) { if (foam[i] !== 0) foam[i] = 0; let a = vx[i]; if (a !== 0) vx[i] = a * a < 1e-14 ? 0 : a * 0.8; a = vy[i]; if (a !== 0) vy[i] = a * a < 1e-14 ? 0 : a * 0.8; continue }
+    const q = Math.max(n, was, 0.004), X = (il - fl[i] + fr[i] - ir) * 0.5 / q, Y = (iu - fu[i] + fd[i] - id) * 0.5 / q; w[i] = n > 0.00016 ? n - (n < 0.0045 && !quick ? 0.00003 : 0.0000085) : 0; vx[i] += ((X < -1 ? -1 : X > 1 ? 1 : X) - vx[i]) * 0.2; vy[i] += ((Y < -1 ? -1 : Y > 1 ? 1 : Y) - vy[i]) * 0.2
+    if (quick) continue
+    const sp = Math.abs(vx[i]) + Math.abs(vy[i])
+    // a current bites a little into its bed, but never makes a canyon of it
+    if (carve && w[i] > 0.004 && sp > 0.14 && h[i] > SEA - 0.03 && firm[i] > 0.5) { const left = 0.018 * carve - (made[i] - h[i]); if (left > 0) { const e = (sp - 0.12) * 0.00009 * carve * Math.min(1, left * 80); h[i] -= e } }
+    if (was < 0.0025 && w[i] >= 0.0025 && h[i] > SEA - 0.02) { foam[i] = 1; if (fresh[i] > 0.08) rushing++ } else { const s = h[i] + w[i], drop = Math.max(0, s - Math.min(h[i + W] + w[i + W], h[i + 1] + w[i + 1], h[i - 1] + w[i - 1])); foam[i] += ((w[i] > 0.003 ? Math.min(0.75, clamp(sp * 0.7 - 0.36 + drop * 6)) : 0) - foam[i]) * 0.05; if (foam[i] < 1e-6) foam[i] = 0 }
+  }
+  for (let x = 0; x < W; x++) for (const y of [0, H - 1]) { const i = I(x, y); w[i] = Math.max(0, SEA - h[i]) } for (let y = 0; y < H; y++) for (const x of [0, W - 1]) { const i = I(x, y); w[i] = Math.max(0, SEA - h[i]) }
+  for (let x = 1; x < W - 1; x++) { const i = I(x, H - 2); w[i] += (Math.max(0, SEA - h[i]) - w[i]) * 0.3 }
+}
+// loose earth slides until it lies at its own angle
+function slump(x0, y0, x1, y1, n) { const M = 0.019 / (K.g.feel.loose || 1); for (let q = 0; q < n; q++) for (let y = Math.max(2, y0); y < Math.min(H - 2, y1); y++) for (let x = Math.max(2, x0); x < Math.min(W - 2, x1); x++) { const i = I(x, y); if (fresh[i] < 0.02 || firm[i] < 0.6) continue; for (let e = 0; e < 4; e++) { const j = e === 0 ? i + 1 : e === 1 ? i - 1 : e === 2 ? i + W : i - W; if (firm[j] < 0.6) continue; const d = h[i] - h[j], a = Math.abs(d); if (a > M) { const k = (a - M) * 0.2 * Math.sign(d); h[i] -= k; h[j] += k; made[i] -= k; made[j] += k; if (fresh[j] < fresh[i] * 0.9) fresh[j] = fresh[i] * 0.9 } } } }
+// water soaks into the banks, and the green follows it
+function moisten(row, gain) {
+  for (let y = 1 + row; y < H - 1; y += 4) for (let x = 1, i = y * W + 1; x < W - 1; x++, i++) {
+    fresh[i] *= 0.9955; if (w[i] > 0.003 && h[i] > SEA - 0.05) { m[i] += (1 - m[i]) * Math.min(1, 0.16 * gain); continue }
+    const c = thirst[i], c2 = c * 1.41, e = Math.max(Math.max(m[i - 1], m[i + 1], m[i - W], m[i + W]) - c, Math.max(m[i - W - 1], m[i - W + 1], m[i + W - 1], m[i + W + 1]) - c2, 0)
+    m[i] += (e - m[i]) * (e > m[i] ? Math.min(1, 0.2 * gain) : 0.004 * gain)
+  }
+}
+function wants(q) { const i = I(q.x | 0, q.y | 0); return m[i] > (q.k === 3 ? 0.4 : q.k === 2 ? 0.36 : 0.3) && w[i] < 0.002 && w[i + W] < 0.002 && fresh[i] < 0.42 && firm[i] > 0.7 && h[i] > SEA + 0.022 && h[i] < 0.88 && Math.abs(h[i + 1] - h[i - 1]) + Math.abs(h[i + W] - h[i - W]) < 0.07 }
+
+function shape(p, act, dt, g, anew) {
+  const R = brush.r, bx = brush.x, by = brush.y, ground = at(plain, bx, by)
+  if (anew) {
+    brush.bed = at(h, bx, by) - 0.02; brush.deep = 0.11; brush.lx = bx; brush.ly = by
+    // starting at the edge of a river means starting from its deepest part, or the water stays where it is
+    for (let y = -6; y < 7; y++) for (let x = -6; x < 7; x++) { const i = I(clamp(bx + x | 0, 0, W - 1), clamp(by + y | 0, 0, H - 1)); if (w[i] > 0.004 && h[i] - 0.003 < brush.bed) brush.bed = h[i] - 0.003 }
+  }
+  const went = Math.hypot(bx - brush.lx, by - brush.ly); brush.lx = bx; brush.ly = by; brush.deep = clamp(brush.deep + dt * 0.05 - went * 0.004, 0.11, 0.2)
+  // a bed always falls away from where the stroke began, so the water can follow; deeper gets harder
+  brush.bed = Math.max(Math.min(brush.bed - went * 0.0012 - dt * 0.016, ground - 0.045), ground - brush.deep, 0.05)
+  const top = Math.min(at(born, bx, by) + 0.13, 1.06), x0 = Math.max(2, bx - R | 0), x1 = Math.min(W - 3, bx + R + 1 | 0), y0 = Math.max(2, by - R | 0), y1 = Math.min(H - 3, by + R + 1 | 0); let vol = 0, wet = 0
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const q = ((x - bx) ** 2 + (y - by) ** 2) / (R * R); if (q > 1) continue
+    const i = I(x, y), f = (1 - q) * Math.sqrt(1 - q) * firm[i], gap = act < 0 ? h[i] - brush.bed - q * 0.045 : top - q * 0.10 - h[i]; if (gap <= 0) continue
+    const d = Math.min(gap * 0.6, f * 0.5 * Math.min(1, 0.22 + gap * 9) * dt * g.feel.power * (1 + 0.3 * K.noise(x * 0.5, y * 0.5 + g.t))); h[i] += act * d; made[i] = h[i]; vol += d
+    fresh[i] = Math.min(1, fresh[i] + f * dt * 7); m[i] *= 1 - f * dt * 3; if (w[i] > 0.004) wet++
+  }
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const q = ((x - bx) ** 2 + (y - by) ** 2) / (R * R); if (q > 1) continue; const i = I(x, y); if (firm[i] < 0.6 || fresh[i] < 0.05) continue; h[i] += ((h[i - 1] + h[i + 1] + h[i - W] + h[i + W]) * 0.25 - h[i]) * 0.16 * (1 - q); made[i] = h[i] }     // the palm smooths what it moves
+  slump(x0 - 5, y0 - 5, x1 + 5, y1 + 5, 2)
+  brush.work = damp(brush.work || 0, clamp(vol / (dt * R * R * 0.32)), 10, dt)
+  if (vol < 0.02 * dt * R) return
+  const wt = at(w, bx, by) > 0.006
+  if (Math.random() < 0.25 + 0.75 * brush.work) for (let k = 0; k < 2; k++) { const a = rand(TAU), r = Math.sqrt(Math.random()) * R * 0.8, V = rand(3, 15); if (dirt.length < 260) dirt.push({ x: bx + Math.cos(a) * r, y: by + Math.sin(a) * r, z: act < 0 ? 0 : rand(12, 24), vx: Math.cos(a) * V, vy: Math.sin(a) * V, vz: act < 0 ? rand(18, 42) : -4, r: rand(1.6, 4.6), t: 0, wet: at(w, bx + Math.cos(a) * r, by + Math.sin(a) * r) > 0.006 }) }
+  if (A.limit('d', 62)) { const v = 0.4 + 0.6 * brush.work, pan = p.x / g.w * 1.4 - 0.7; A.hit(wt ? { f: rand(420, 900), f2: 1500, q: 1.6, g: 0.075 * v, d: 0.07, pan } : { f: rand(280, 720), f2: 180, q: 0.8, g: 0.12 * v, d: 0.075, pan }) }
+  g.shake(0.004)
+}
+
+function update(dt, g) {
+  const p = g.p, X = clamp((p.x - ox) / S, 0, W), Y = clamp((p.y - oy) / S, 0, H); if (p.lp || p.rp) { brush.x = X; brush.y = Y } brush.x = damp(brush.x, X, 34, dt); brush.y = damp(brush.y, Y, 34, dt); brush.r = 11 * g.feel.size; const had = hand; if (p.lp) hand = -1; if (p.rp) hand = 1; if (!p.l && !p.r) hand = 0; else if (hand < 0 ? !p.l : !p.r) hand = p.l ? -1 : 1; const act = hand; brush.on = damp(brush.on, act, 14, dt)
+  if (act) shape(p, act, dt, g, act !== had || p.lp || p.rp); else brush.work = 0
+  if (p.lp || p.rp) rings.push({ x: X, y: Y, t: 0 })
+  digS.set(act ? 0.03 + 0.045 * (brush.work || 0) : 0, act > 0 ? 300 : 440)
+  rushing *= 0.9; step(); step(); moisten(soak = (soak + 1) % 4, 1)
+  if (g.frame % 6 === 0) { let flow = 0; for (let i = W; i < N - W; i += 5) if (w[i] > 0.004 && h[i] > SEA) flow += foam[i]; heard = damp(heard, flow * 5, 2, dt * 6) } river.set(clamp(heard * 0.00022, 0.006, 0.05), 760 + clamp(heard * 0.4, 0, 300)); rushS.set(clamp(rushing * 0.0016, 0, 0.075), 480 + clamp(rushing * 5, 0, 360))
+
+  let alive = 0, fresh1 = 0
+  for (const q of plants) {
+    if ((q.hold -= dt) <= 0) { q.hold = rand(0.12, 0.3); const v = wants(q); if (v && !q.want && q.s < 0.05) { if (Math.random() < 0.42) { q.want = 1; q.v = 2; fresh1++ } } else q.want = v ? 1 : 0 }
+    if (q.want ? q.s !== 1 : q.s > 0) { q.v += (((q.want ? 1 : 0) - q.s) * (q.want ? 150 : 60) - q.v * 13) * dt; q.s = Math.max(0, q.s + q.v * dt); if (q.want && Math.abs(q.s - 1) < 0.002 && Math.abs(q.v) < 0.02) { q.s = 1; q.v = 0 } } if (q.s > 0.5) alive++
+  }
+  green = alive; if (fresh1 && A.limit('gr', 260)) A.pluck(randi(2, 11), { g: 0.026, d: 0.25, pan: rand(-0.6, 0.6) })
+  for (const q of mills) turn(q, dt, g)
+  sail(dt, g)
+  for (let i = dirt.length - 1; i >= 0; i--) { const q = dirt[i]; q.t += dt; q.vz -= 120 * dt; q.x += q.vx * dt; q.y += q.vy * dt; q.z += q.vz * dt; if (q.z < 0 || q.t > 1.4) { if (at(w, q.x, q.y) > 0.008 && Math.random() < 0.35) rings.push({ x: q.x, y: q.y, t: 0.3, s: 0.35 }); dirt.splice(i, 1) } }
+  for (let i = rings.length - 1; i >= 0; i--) if ((rings[i].t += dt * 1.9) > 1) rings.splice(i, 1)
+}
+function turn(q, dt, g) {
+  let f = 0; for (let b = -5; b < 6; b++) for (let a = -11; a < 9; a++) { const i = I(clamp(q.x + a, 1, W - 2), clamp(q.y + b, 1, H - 2)); if (w[i] > 0.003 && h[i] > SEA - 0.03) f += 0.4 + Math.abs(vx[i]) + Math.abs(vy[i]) }
+  q.v = damp(q.v, clamp(f / 14) * 2.6, 1.6, dt); q.a += q.v * dt; q.sq.step(dt)
+  if (q.v > 0.35) {
+    q.drink += dt
+    if (!q.on && q.drink > 0.5) { q.on = 1; q.sq.kick(9); rings.push({ x: q.x, y: q.y, t: 0, s: 1.6 }); for (let k = 0; k < 5; k++) A.pluck([0, 2, 4, 7, 9][k], { when: k * 0.09, g: 0.12, send: 0.6, d: 1 }); const n = mills.filter((z) => z.on).length; g.say(n === 4 ? 'All four mills are turning. The whole valley drinks.' : `A mill is turning. ${n} of 4`) }
+    if (q.on && q.houses.length < 5 && q.drink > 1.4 + q.houses.length * 1.1) {
+      let best = null, bs = -1e9; for (let k = 0; k < 60; k++) { const a = rand(TAU), r = rand(13, 23), x = q.x + Math.cos(a) * r, y = q.y + Math.sin(a) * r * 0.8; if (x < 8 || x > W - 9 || y < 12 || y > H - 6) continue; let bad = 0; for (let b = -4; b < 3; b++) for (let e = -5; e < 6; e++) { const i = I(x + e | 0, y + b | 0); if (w[i] > 0.002) bad += 2; if (made[i] < born[i] - 0.03) bad += 1; if (h[i] < SEA + 0.03) bad += 2 } for (const z of [...mills, ...mills.flatMap((o) => o.houses)]) if (Math.abs(z.x - x) < 10 && Math.abs(z.y - y) < 8) bad += 50; const sc = -bad - r * 0.3; if (sc > bs) { bs = sc; best = [x, y] } }
+      const n = q.houses.length; q.drink = Math.max(q.drink, 1.4 + n * 1.1)
+      if (best && bs > -14) { const z = { x: best[0], y: best[1], s: new K.Spring(0, 210, 11), n }; z.s.to = 1; q.houses.push(z); stand(z.x, z.y - 1, 4.2, 3.4); A.thud(0.14, 130); A.pluck(n + 4, { g: 0.09 }) } else q.drink -= 1
+    }
+  }
+  for (const z of q.houses) z.s.step(dt)
+}
+// small boats show where the current goes: they keep to deep water, and take a new branch when you dig one
+function sail(dt, g) {
+  sailing = 0
+  for (const b of boats) {
+    if (b.dead > 0) { b.dead -= dt; if (b.dead <= 0) { const s = springs[(b.n + (b.trip = (b.trip || 0) + 1)) % 3]; b.x = s[0] + rand(-1, 1); b.y = s[1] + 4; b.vx = b.vy = 0; b.s = 0; b.age = 0; b.stuck = 0; b.out = 0 } continue }
+    b.age += dt; const d = at(w, b.x, b.y), sea = at(h, b.x, b.y) < SEA - 0.02, sx = at(w, b.x + 2.4, b.y) - at(w, b.x - 2.4, b.y), sy = at(w, b.x, b.y + 2.4) - at(w, b.x, b.y - 2.4)
+    let tx = at(vx, b.x, b.y) * 30 + clamp(sx * 130, -5, 5), ty = at(vy, b.x, b.y) * 30 + clamp(sy * 130, -5, 5) + 1.6; if (sea) { tx = Math.sin(g.t * 0.2 + b.n * 2) * 2.2 + clamp(sx * 40, -2, 2); ty = 3 }
+    for (const o of boats) if (o !== b && !(o.dead > 0)) { const X = b.x - o.x, Y = b.y - o.y, q = Math.hypot(X, Y); if (q < 7 && q > 0.01) { tx += X / q * (7 - q) * 1.4; ty += Y / q * (7 - q) * 1.4 } }
+    const V = Math.hypot(tx, ty); if (V > 14) { tx *= 14 / V; ty *= 14 / V } b.vx = damp(b.vx, tx, 3.5, dt); b.vy = damp(b.vy, ty, 3.5, dt); const nx = b.x + b.vx * dt, ny = b.y + b.vy * dt
+    if (at(w, nx, ny) > 0.003 || d <= 0.003) { b.x = nx; b.y = ny } else if (at(w, nx, b.y) > 0.003) { b.x = nx; b.vy *= 0.5 } else if (at(w, b.x, ny) > 0.003) { b.y = ny; b.vx *= 0.5 } else { b.vx *= 0.6; b.vy *= 0.6 }
+    b.stuck = Math.hypot(b.vx, b.vy) < 0.5 || d < 0.003 ? b.stuck + dt : Math.max(0, b.stuck - dt); if (Math.abs(b.vx) > 0.8) b.f = damp(b.f, Math.sign(b.vx), 5, dt)
+    if (b.stuck > 4 || b.age > 150 || b.y > H - 9 || b.x < 5 || b.x > W - 6) b.out = 1
+    b.s = damp(b.s, b.out ? 0 : 1, 3, dt); if (b.out && b.s < 0.03) b.dead = rand(1.5, 5); else sailing++
+  }
+}
+
+const SPR = {}
+function sprites(g) {
+  const s = S / 5 * g.dpr, mk = (W0, H0, f) => K.canvas(W0 * s, H0 * s, (c) => { c.scale(s, s); f(c) }), E = (c, x, y, a, b, col, r = 0) => { c.fillStyle = col; c.beginPath(); c.ellipse(x, y, a, b, r, 0, TAU); c.fill() }
+  SPR[0] = [0, 1, 2, 3].map((n) => mk(16, 16, (c) => { c.strokeStyle = ['#5f8a3c', '#74a048', '#55803a', '#86ad4e'][n]; c.lineWidth = 1.8; c.lineCap = 'round'; for (let i = -2; i < 3; i++) { c.beginPath(); c.moveTo(8 + i, 14); c.quadraticCurveTo(8 + i * 1.6, 9, 8 + i * 2.7, 6 + Math.abs(i)); c.stroke() } }))
+  SPR[1] = ['#ffd45e', '#ff8fa3', '#fff6ea', '#c49bff'].map((k) => mk(16, 18, (c) => { for (const [x, y] of [[5, 9], [10, 6], [12, 12]]) { c.strokeStyle = '#5f8a3c'; c.lineWidth = 1.3; c.beginPath(); c.moveTo(8, 16); c.lineTo(x, y); c.stroke(); E(c, x, y, 2.7, 2.7, k); E(c, x, y, 1, 1, '#a8641e') } }))
+  SPR[2] = ['#5b8f45', '#4e8142', '#6b9c4a', '#74a352'].map((k) => mk(26, 24, (c) => { E(c, 14, 20, 11, 4, 'rgba(60,45,70,.24)'); E(c, 9, 14, 7, 7, K.shade(k, -0.15)); E(c, 17, 14, 8, 7.5, k); E(c, 12, 9, 7, 6.5, K.shade(k, 0.12)); E(c, 10, 7, 3, 2.4, K.shade(k, 0.3)) }))
+  SPR[3] = [0, 1, 2, 3].map((n) => mk(40, 52, (c) => { E(c, 24, 46, 14, 5, 'rgba(60,45,70,.26)'); c.fillStyle = '#6b4530'; c.fillRect(17.5, 32, 5, 14); if (n % 2) { for (const [y, r, k] of [[33, 13, '#3f7551'], [24, 11, '#4a865c'], [15, 8.4, '#589a68']]) { c.fillStyle = k; c.beginPath(); c.moveTo(20 - r, y + 5); c.lineTo(20, y - 13); c.lineTo(20 + r, y + 5); c.quadraticCurveTo(20, y + 9, 20 - r, y + 5); c.fill() } } else { E(c, 20, 25, 13, 12, '#528845'); E(c, 13, 28, 8, 7.5, '#4a7c3e'); E(c, 27, 28, 8.4, 7.6, '#4e8242'); E(c, 18, 17, 9, 8.4, '#6ea257'); E(c, 15, 14, 4, 3.2, '#9cc673'); if (n === 2) for (const [x, y] of [[13, 24], [24, 20], [27, 29], [18, 30]]) E(c, x, y, 1.9, 1.9, '#ff9a6a') } }))
+  SPR.boat = ['#e8674f', '#f0b14a', '#5f9fb8', '#d97f96', '#7f9a55', '#8d7fc0'].map((k) => mk(34, 36, (c) => {
+    E(c, 18, 30, 14, 3.4, 'rgba(20,60,80,.25)'); c.strokeStyle = '#7a4c33'; c.lineWidth = 1.6; c.beginPath(); c.moveTo(16, 25); c.lineTo(16, 3); c.stroke()
+    c.fillStyle = '#fffaf0'; c.beginPath(); c.moveTo(17.4, 4); c.quadraticCurveTo(29, 12, 28, 21.5); c.lineTo(17.4, 21.5); c.fill(); c.fillStyle = k; c.beginPath(); c.moveTo(14.6, 7); c.quadraticCurveTo(8, 14, 7, 21.5); c.lineTo(14.6, 21.5); c.fill(); c.fillStyle = k; c.beginPath(); c.moveTo(16, 2.6); c.lineTo(16, 6); c.lineTo(10, 4.3); c.fill()
+    c.fillStyle = '#8a5638'; c.beginPath(); c.moveTo(3.5, 23.5); c.lineTo(31.5, 23.5); c.quadraticCurveTo(29, 31, 23, 31); c.lineTo(10, 31); c.quadraticCurveTo(5, 30.5, 3.5, 23.5); c.fill(); c.fillStyle = '#b57a50'; c.beginPath(); c.roundRect(3, 22.6, 29, 2.6, 1.3); c.fill()
+  }))
+}
+function resize(g) {
+  S = Math.max(g.w / W, g.h / H); if (g.w / S < W - 26) S = g.w / (W - 26)      // a tall window sees all four mills and more sea
+  ox = (g.w - W * S) / 2; oy = Math.max(0, H * S - g.h) * -0.36; sprites(g)
+}
+function render(ctx, g) {
+  pack(); tT(); tF(); sh.draw({ res: [W * S, H * S], off: [ox, oy], size: [g.w, g.h], t: g.t, sea: SEA, br: [brush.x / W, brush.y / H, brush.on, brush.r], shk: [g.sx / g.w * 0.6, g.sy / g.h * 0.6] })
+  ctx.clearRect(0, 0, g.w, g.h); ctx.save(); ctx.translate(ox - g.sx, oy - g.sy); ctx.scale(S, S)
+  for (const [x, y] of springs) for (const o of [0, 0.5]) { const t = (g.t * 0.45 + o) % 1; ctx.strokeStyle = `rgba(255,255,255,${0.55 * (1 - t)})`; ctx.lineWidth = 0.35; ctx.beginPath(); ctx.ellipse(x, y, 0.8 + t * 2.6, 0.6 + t * 1.9, 0, 0, TAU); ctx.stroke() }
+  for (const q of rings) { ctx.strokeStyle = `rgba(255,250,232,${0.6 * (1 - q.t)})`; ctx.lineWidth = 0.4; ctx.beginPath(); ctx.arc(q.x, q.y, (q.s || 1) * (3 + q.t * brush.r), 0, TAU); ctx.stroke() }
+  // everything that stands on the land or swims, back to front
+  const list = []; for (const q of mills) { list.push([q.y, 0, q]); for (const z of q.houses) list.push([z.y, 1, z]) } for (const b of boats) if (!(b.dead > 0)) list.push([b.y, 2, b])
+  list.sort((a, b) => a[0] - b[0]); let li = 0; const one = (o) => o[1] === 0 ? drawMill(ctx, o[2], g) : o[1] === 1 ? drawHouse(ctx, o[2], g) : drawBoat(ctx, o[2], g)
+  for (const q of plants) { while (li < list.length && list[li][0] < q.y) one(list[li++]); if (q.s < 0.02) continue; const c = SPR[q.k][q.n], cw = (q.k < 2 ? 3.2 : q.k === 2 ? 5.2 : 8) * q.z, ch = (q.k === 0 ? 3.2 : q.k === 1 ? 3.6 : q.k === 2 ? 4.8 : 10.4) * q.z, sw = q.k > 1 ? Math.sin(g.t * 1.2 + q.p) * 0.03 : Math.sin(g.t * 1.8 + q.p) * 0.12, s = q.s; ctx.save(); ctx.translate(q.x, q.y); ctx.transform(1, 0, -sw, 1, 0, 0); if (s !== 1) ctx.scale(lerp(s, 1, 0.3) * Math.min(1, s * 3), s); ctx.drawImage(c, -cw / 2, -ch * 0.92, cw, ch); ctx.restore() }
+  while (li < list.length) one(list[li++])
+  for (const q of dirt) { ctx.fillStyle = 'rgba(70,40,50,.2)'; ctx.beginPath(); ctx.ellipse(q.x, q.y, q.r / 5, q.r / 9, 0, 0, TAU); ctx.fill(); ctx.fillStyle = q.wet ? '#c4ecea' : ['#9a6746', '#b57e56', '#7f5238'][(q.r * 10 | 0) % 3]; ctx.beginPath(); ctx.arc(q.x, q.y - q.z * 0.3, q.r / 5, 0, TAU); ctx.fill() }
+  // brush
+  const R = brush.r * (1 - 0.12 * Math.abs(brush.on)); ctx.lineWidth = 0.9; ctx.strokeStyle = 'rgba(70,45,50,.22)'; ctx.beginPath(); ctx.arc(brush.x, brush.y, R, 0, TAU); ctx.stroke()
+  ctx.strokeStyle = hand > 0 ? '#ffe2a0' : '#fffaf0'; ctx.globalAlpha = 0.92; ctx.lineWidth = 0.46; ctx.setLineDash([2, 1.6]); ctx.lineDashOffset = -g.t * 5 * (hand > 0 ? -1 : 1); ctx.beginPath(); ctx.arc(brush.x, brush.y, R, 0, TAU); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1; ctx.fillStyle = '#fffaf0'; ctx.beginPath(); ctx.arc((g.p.x - ox) / S, (g.p.y - oy) / S, 0.55, 0, TAU); ctx.fill()
+  ctx.restore()
+}
+function drawBoat(ctx, b, g) {
+  const V = Math.hypot(b.vx, b.vy), c = SPR.boat[b.n], s = b.s * 0.92; if (V > 1.5) { ctx.strokeStyle = `rgba(255,255,255,${clamp(V * 0.06, 0, 0.5) * b.s})`; ctx.lineWidth = 0.35; const ux = -b.vx / V, uy = -b.vy / V; for (const o of [-1, 1]) { ctx.beginPath(); ctx.moveTo(b.x + ux * 1.2 - uy * o * 1.2, b.y + uy * 1.2 + ux * o * 1.2); ctx.lineTo(b.x + ux * 5 - uy * o * 2.6, b.y + uy * 5 + ux * o * 2.6); ctx.stroke() } }
+  ctx.save(); ctx.translate(b.x, b.y + Math.sin(g.t * 2 + b.n) * 0.15); ctx.rotate(Math.sin(g.t * 1.6 + b.n * 2) * 0.05); ctx.scale(s * (Math.abs(b.f) < 0.25 ? 0.25 * Math.sign(b.f || 1) : b.f), s); ctx.drawImage(c, -3.4, -5.9, 6.8, 7.2); ctx.restore()
+}
+function drawMill(ctx, q, g) {
+  const e = clamp(q.sq.x * 0.03, -0.15, 0.15), s = 0.2, lit = q.on; ctx.save(); ctx.translate(q.x, q.y); ctx.scale(s * (1 - e * 0.6), s * (1 + e)); const R = (x, y, w0, h0, r, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.roundRect(x, y, w0, h0, r); ctx.fill() }
+  ctx.fillStyle = 'rgba(60,40,60,.22)'; ctx.beginPath(); ctx.ellipse(12, 5, 36, 11, 0, 0, TAU); ctx.fill()
+  // a ring of stones holds the ground under the house
+  for (let i = 0; i < 9; i++) { const a = Math.PI * (0.02 + i / 8 * 0.96); ctx.fillStyle = i % 2 ? '#b9aaa6' : '#a3949a'; ctx.beginPath(); ctx.ellipse(3 + Math.cos(a) * 27, 3 + Math.sin(a) * 6.5, 4.6, 3.8, 0, 0, TAU); ctx.fill() }
+  R(-20, -44, 42, 48, 4, lit ? '#f7e7c8' : '#d6cab4'); R(-20, -14, 42, 18, [0, 0, 4, 4], lit ? '#dfc49a' : '#bab09c'); ctx.fillStyle = lit ? '#c25a41' : '#97807a'; ctx.beginPath(); ctx.moveTo(-27, -40); ctx.lineTo(1, -72); ctx.lineTo(29, -40); ctx.fill(); ctx.fillStyle = lit ? '#de7a58' : '#ad958a'; ctx.beginPath(); ctx.moveTo(-27, -40); ctx.lineTo(1, -72); ctx.lineTo(1, -40); ctx.fill(); R(-6, -34, 13, 13, 3, lit ? '#ffe08a' : '#6a6068'); if (lit) K.stamp(ctx, '#ffb65c', 0, -27, 17, 0.3); R(-6, -14, 13, 18, [6, 6, 0, 0], '#5b3625')
+  ctx.translate(-26, -8); ctx.rotate(-q.a); ctx.strokeStyle = '#7a4c33'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(0, 0, 17, 0, TAU); ctx.stroke(); ctx.lineWidth = 3; ctx.beginPath(); for (let i = 0; i < 8; i++) { const a = i / 8 * TAU; ctx.moveTo(0, 0); ctx.lineTo(Math.cos(a) * 23, Math.sin(a) * 23) } ctx.stroke(); ctx.restore()
+  if (!lit) { const b = Math.sin(g.t * 2 + q.x) * 0.5; ctx.save(); ctx.translate(q.x, q.y - 18 + b); ctx.fillStyle = 'rgba(60,40,60,.18)'; ctx.beginPath(); ctx.arc(0.4, 0.6, 3.6, 0, TAU); ctx.fill(); ctx.fillStyle = '#fffaf0'; ctx.beginPath(); ctx.arc(0, 0, 3.4, 0, TAU); ctx.fill(); ctx.beginPath(); ctx.moveTo(-1.2, 2.8); ctx.lineTo(0, 5); ctx.lineTo(1.2, 2.8); ctx.fill(); ctx.fillStyle = '#3f9fc4'; ctx.beginPath(); ctx.moveTo(0, -2.1); ctx.quadraticCurveTo(2.3, 0.7, 0, 1.9); ctx.quadraticCurveTo(-2.3, 0.7, 0, -2.1); ctx.fill(); ctx.restore() }
+}
+function drawHouse(ctx, z, g) { const s = 0.17 * Math.max(0, z.s.x), c = ['#5f8f8a', '#c9803c', '#6f7fa8', '#a8584e', '#7f9a55'][z.n]; ctx.save(); ctx.translate(z.x, z.y); ctx.scale(s, s); ctx.fillStyle = 'rgba(60,40,60,.22)'; ctx.beginPath(); ctx.ellipse(8, 3, 28, 8, 0, 0, TAU); ctx.fill(); ctx.fillStyle = '#f7e9cd'; ctx.beginPath(); ctx.roundRect(-18, -26, 36, 30, 3); ctx.fill(); ctx.fillStyle = c; ctx.beginPath(); ctx.moveTo(-24, -23); ctx.lineTo(0, -48); ctx.lineTo(24, -23); ctx.fill(); ctx.fillStyle = '#ffffff30'; ctx.beginPath(); ctx.moveTo(-24, -23); ctx.lineTo(0, -48); ctx.lineTo(0, -23); ctx.fill(); ctx.fillStyle = '#5b3625'; ctx.beginPath(); ctx.roundRect(-13, -12, 10, 16, [5, 5, 0, 0]); ctx.fill(); ctx.fillStyle = '#ffdf94'; ctx.beginPath(); ctx.roundRect(3, -14, 9, 9, 2); ctx.fill(); for (let i = 0; i < 3; i++) { const t = (g.t * 0.25 + i / 3 + z.n * 0.2) % 1; ctx.fillStyle = `rgba(255,255,255,${0.5 * (1 - t)})`; ctx.beginPath(); ctx.arc(12 + t * 16, -46 - t * 34, 3 + t * 8, 0, TAU); ctx.fill() } ctx.restore() }
+// where to start digging for a mill: the nearest running water that lies higher
+function source(q) { let best = null, bd = 1e9; for (let y = 24; y < q.y - 6; y += 2) for (let x = 8; x < W - 8; x += 2) { const i = I(x, y); if (w[i] > 0.008 && h[i] > at(born, q.x, q.y) + 0.03) { const D = Math.hypot(x - q.x, (y - q.y) * 1.1); if (D < bd) { bd = D; best = [x, y] } } } return best }
+K.start({
+  id: '07-delta', title: 'Delta', line: 'Shape the land with your hand. The rivers and the green follow.', gl: true, step: 1 / 60, maxDpr: 1.5, resize,
+  keys: [['Left mouse', 'dig a bed'], ['Right mouse', 'pile up land'], ['Goal', 'bring water to the four mills']],
+  feel: [{ key: 'size', label: 'Hand size', min: 0.45, max: 2.6, value: 1 }, { key: 'power', label: 'Digging speed', min: 0.3, max: 3, value: 1 }, { key: 'loose', label: 'How firm the ground is', min: 0.3, max: 2, value: 1 }, { key: 'spring', label: 'Water from the springs', min: 0, max: 3, value: 1 }, { key: 'carve', label: 'How much rivers carve', min: 0, max: 8, value: 1 }],
+  init, update, render,
+  async bot(b, g) {
+    const to = (x, y, ms) => b.to((x * S + ox) / g.w, (y * S + oy) / g.h, ms)
+    for (const n of [1, 2, 0, 3]) {
+      const q = mills[n]; if (q.on) continue; const s = source(q); if (!s) continue; await to(s[0], s[1], 420); b.down()
+      const side = Math.sign(s[0] - q.x) || 1, ex = q.x - 9, ey = q.y - 1; for (let i = 1; i <= 12; i++) { const t = i / 12, bend = Math.sin(t * Math.PI) * 6 * side; await to(lerp(s[0], ex, t) + bend * 0.4, lerp(s[1], ey, t) - bend * side * 0.7, 210) }
+      for (let k = 1; k < 5; k++) await to(ex + k * 2.4, q.y + k * 7, 260); b.up(); await b.wait(2600)
+    }
+    await to(W * 0.5, H * 0.62, 500); b.down('r'); await to(W * 0.55, H * 0.66, 1500); b.up('r'); await b.wait(3500)
+    // give the land back, so the preview can play again
+    if (mills.every((q) => q.on)) { for (const q of mills) for (const z of q.houses) z.s.to = 0; for (let k = 0; k < 90; k++) { for (let i = 0; i < N; i++) { const d = (born[i] - h[i]) * 0.06; h[i] += d; made[i] = h[i] } await b.wait(16) } h.set(born); made.set(born); firm.fill(1); for (const q of mills) { q.on = 0; q.drink = -5; q.houses = []; stand(q.x + 1, q.y - 1.5, 7, 5.4) } await b.wait(2500) }
+  },
+})
+</script></body></html>

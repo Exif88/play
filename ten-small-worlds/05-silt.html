@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Silt · Ten small worlds</title><meta name="description" content="Blow sand off the sea floor and see what the water gives back."><meta name="theme-color" content="#15110f"><link rel="icon" href="icon.png"><link rel="apple-touch-icon" href="icon.png">
+<link rel="stylesheet" href="kit.css"></head><body>
+<script src="kit.js"></script>
+<script>
+'use strict'
+const { clamp, lerp, damp, rand, randi, TAU, audio: A } = K
+// the sea is a real fluid: F-sized cells of moving water that carry silt, bend kelp and push fish
+const F = 14, GW = 260, GH = 86, WW = F * GW, WH = F * GH, VIEW = 800
+const N = GW * GH, u = new Float32Array(N), v = new Float32Array(N), u0 = new Float32Array(N), v0 = new Float32Array(N), pr = new Float32Array(N), dv = new Float32Array(N), cu = new Float32Array(N), s = new Float32Array(N), s1 = new Float32Array(N), open = new Uint8Array(N)
+// the bed: hard rock below, a blanket of sand on top (one height per column), wash = where it was stirred just now
+const C = 4, CN = WW / C, rock = new Float32Array(CN), sand = new Float32Array(CN), wash = new Float32Array(CN), top0 = new Float32Array(CN)
+const cam = { x: 0, y: 0 }; let zoom = 1, vw = 1400, vh = VIEW, bg, beam, cone, cloud, tick = 0
+const sub = { x: 620, y: 560, vx: 0, vy: 0, prop: 0, aim: 0.6, side: 1, face: 1, roll: new K.Spring(0, 90, 9), sq: new K.Spring(0, 240, 12), back: new K.Spring(0, 420, 20) }
+const grains = [], bubbles = [], kelp = [], fish = [], finds = [], spark = [], rays = [], streaks = [], puffs = [], specks = []
+const reach = { q: 0, x: 0, y: 0, on: 0 }, lure = { x: 0, y: 0, t: 99 }
+let jet, hum, rumble, shelf = 0
+const I = (x, y) => y * GW + x
+const bedY = (x) => { const c = clamp(x / C, 0, CN - 1.01), i = c | 0, f = c - i; return lerp(rock[i] - sand[i], rock[i + 1] - sand[i + 1], f) }
+const puff = (x, y, r, a) => { if (puffs.length < 12) puffs.push([x, y, r, a]) }
+
+function init(g) {
+  K.seedNoise(41)
+  for (let i = 0; i < CN; i++) { const x = i / CN * 14; rock[i] = 960 + K.fbm(x * 0.5, 1.5, 4) * 460 + K.smooth(0.42, 0.5, i / CN) * 80 - K.smooth(0.7, 0.78, i / CN) * 170; sand[i] = Math.max(14, 88 + K.fbm(x * 0.9, 7, 2) * 170) }
+  for (let k = 0; k < 200; k++) slide(0.6)
+  wash.fill(1); for (let k = 0; k < 2600; k++) soften(0.9)
+  wash.fill(0); for (let i = 0; i < CN; i++) top0[i] = rock[i] - sand[i]
+  solids()
+  for (let x = 90; x < WW - 60; x += rand(34, 150)) { const i = x / C | 0; if (sand[i] > 95) continue; const n = randi(9, 21), L = rand(15, 21), base = bedY(x) + 8, k = { x, L, n, p: [], hue: K.pick(['#3f8f6d', '#4fa07a', '#6a9a55', '#2f7d74']), w: rand(6, 11), front: Math.random() < 0.2 }; for (let j = 0; j < n; j++) k.p.push({ x: x + rand(-3, 3), y: base - j * L, px: x, py: base - j * L }); kelp.push(k) }
+  for (let s0 = 0; s0 < 5; s0++) { const cx = rand(300, WW - 300), cy = rand(260, 560), c = ['#ffb45e', '#ff8d7a', '#8fd6e8', '#ffe08a', '#c6a5ff'][s0]; for (let i = 0; i < 17; i++) fish.push({ x: cx + rand(-70, 70), y: cy + rand(-50, 50), vx: rand(-30, 30), vy: 0, sc: s0, c, c2: K.shade(c, -0.18), z: rand(0.75, 1.2), w: rand(TAU), fear: 0, d: 1, to: 1 }) }
+  for (let i = 0; i < 420; i++) { const c = randi(4, CN - 5); specks.push({ c, d: rand(8, 120), r: rand(1.4, 3.6), col: i % 3 }) }
+  specks.sort((a, b) => a.c - b.c); hide()
+  for (let i = 0; i < 9; i++) rays.push({ x: rand(WW), w: rand(60, 210), p: rand(9) })
+  jet = A.loop({ type: 'bandpass', q: 0.6, f: 500 }); hum = A.loop({ type: 'lowpass', q: 2, f: 150, tone: 0.5 }); rumble = A.loop({ type: 'lowpass', q: 0.5, f: 170 })
+  cloud = makeCloud(); resize(g); cam.x = clamp(sub.x - vw * 0.42, 0, WW - vw); cam.y = clamp(sub.y - vh * 0.52, 0, WH - vh)
+  if (cloud) { cloud.step(1 / 60, 0); cloud.draw() }       // compile both programs now, not at the first blow
+}
+function resize(g) { zoom = Math.max(g.h / VIEW, g.w / 2600); vw = g.w / zoom; vh = g.h / zoom; if (cloud) cloud.size(g.w * g.fine, g.h * g.fine) }
+// seventeen things sleep in the sand. When all are found, the sea hides new ones.
+const KINDS = ['pearl', 'amphora', 'star', 'coin', 'shell', 'anchor', 'pearl', 'coin', 'shell', 'star', 'amphora', 'coin', 'pearl', 'shell', 'coin', 'star', 'chest']
+function hide() {
+  finds.length = 0; shelf = 0
+  KINDS.forEach((k, n) => { let i = 0; for (let q = 0; q < 80; q++) { i = clamp(((n + 0.6 + rand(-0.4, 0.4)) / (KINDS.length + 0.4) * CN) | 0, 60, CN - 60); if (sand[i] > 56 && Math.abs(i * C - sub.x) > 60) break } const r = { amphora: 20, anchor: 26, chest: 25 }[k] || 12; finds.push({ k, x: i * C, y: rock[i] - rand(r * 0.7, Math.max(r * 0.7 + 1, sand[i] - r - 16)), vx: 0, vy: 0, a: rand(-0.6, 0.6), va: 0, in: true, got: 0, ph: rand(9), r }) })
+}
+function solids() { for (let x = 0; x < GW; x++) { const t = bedY((x + 0.5) * F); for (let y = 0; y < GH; y++) open[I(x, y)] = y > 0 && y < GH - 1 && x > 0 && x < GW - 1 && (y + 0.35) * F < t ? 1 : 0 } }
+// crests that were just stirred are rounded by the water moving over them
+function soften(k) { for (let i = 1; i < CN - 1; i++) { const w = wash[i]; if (sand[i] <= 1 || w < 0.02) continue; const a = rock[i] - sand[i], m = ((rock[i - 1] - sand[i - 1] + rock[i + 1] - sand[i + 1]) / 2 - a) * k * w * 0.5; if (m > 0) { const q = Math.min(m, sand[i]); sand[i] -= q; sand[i - 1] += q / 2; sand[i + 1] += q / 2 } } }
+// sand finds its slope: whatever is too steep slides
+function slide(k) {
+  let moved = 0, most = 0, at = 0; const M = 2.5
+  for (const dir of [1, -1]) for (let q = 1; q < CN - 1; q++) { const i = dir > 0 ? q : CN - 1 - q, j = i + dir, d = (rock[j] - sand[j]) - (rock[i] - sand[i]); if (d > M && sand[i] > 0) { const m = Math.min(sand[i], (d - M) * 0.5 * k); sand[i] -= m; sand[j] += m; moved += m; if (m > 0.05) { wash[i] = Math.min(1, wash[i] + m * 0.2); wash[j] = Math.min(1, wash[j] + m * 0.2) } if (m > most) { most = m; at = j } } }
+  if (most > 0.9) puff(at * C, bedY(at * C) - 4, 15, Math.min(0.09, most * 0.03)); return moved
+}
+
+// what the water lost on the way drifts back into the holes, slowly: the sea never runs out of sand
+let whole = 0
+function tide() { let now = 0, miss = 0; for (let i = 0; i < CN; i++) { now += sand[i]; miss += Math.max(0, rock[i] - top0[i] - sand[i]) } for (let i = 0; i < N; i++) now += s[i] * 12.2; if (!whole) whole = now; const give = clamp((whole - now) * 0.015, 0, 200); if (give > 0 && miss > 1) for (let i = 0; i < CN; i++) sand[i] += give * Math.max(0, rock[i] - top0[i] - sand[i]) / miss }
+
+function flow(dt) {
+  // carry
+  const k = dt / F
+  for (let y = 1; y < GH - 1; y++) for (let x = 1; x < GW - 1; x++) {
+    const i = I(x, y); if (!open[i]) { u0[i] = v0[i] = s1[i] = 0; continue }
+    const X = clamp(x - u[i] * k, 0.5, GW - 1.5), Y = clamp(y - v[i] * k, 0.5, GH - 1.5), a = X | 0, b = Y | 0, fx = X - a, fy = Y - b, j = I(a, b), w0 = (1 - fx) * (1 - fy), w1 = fx * (1 - fy), w2 = (1 - fx) * fy, w3 = fx * fy
+    u0[i] = (u[j] * w0 + u[j + 1] * w1 + u[j + GW] * w2 + u[j + GW + 1] * w3) * 0.9962; v0[i] = (v[j] * w0 + v[j + 1] * w1 + v[j + GW] * w2 + v[j + GW + 1] * w3) * 0.9962
+    const o0 = open[j] * w0, o1 = open[j + 1] * w1, o2 = open[j + GW] * w2, o3 = open[j + GW + 1] * w3, o = o0 + o1 + o2 + o3; s1[i] = o > 0.01 ? (s[j] * o0 + s[j + 1] * o1 + s[j + GW] * o2 + s[j + GW + 1] * o3) / o : 0      // the bed takes nothing away
+  }
+  for (let y = 1; y < GH - 1; y++) for (let x = 1; x < GW - 1; x++) { const i = I(x, y); if (!open[i]) { u[i] = v[i] = 0; continue } const a = u0[i], b = v0[i]; u[i] = a + ((open[i - 1] ? u0[i - 1] : a) + (open[i + 1] ? u0[i + 1] : a) + (open[i - GW] ? u0[i - GW] : a) + (open[i + GW] ? u0[i + GW] : a) - 4 * a) * 0.035; v[i] = b + ((open[i - 1] ? v0[i - 1] : b) + (open[i + 1] ? v0[i + 1] : b) + (open[i - GW] ? v0[i - GW] : b) + (open[i + GW] ? v0[i + GW] : b) - 4 * b) * 0.035 }
+  // swirls stay lively, and water full of silt sinks a little
+  for (let y = 1; y < GH - 1; y++) for (let x = 1; x < GW - 1; x++) { const i = I(x, y); cu[i] = Math.abs(v[i + 1] - v[i - 1] - u[i + GW] + u[i - GW]) * 0.5 }
+  for (let y = 2; y < GH - 2; y++) for (let x = 2; x < GW - 2; x++) {
+    const i = I(x, y); if (!open[i]) continue; v[i] += s1[i] * 14 * dt; if (cu[i] < 2) continue
+    const w = (v0[i + 1] - v0[i - 1] - u0[i + GW] + u0[i - GW]) * 0.5, gx = cu[i + 1] - cu[i - 1], gy = cu[i + GW] - cu[i - GW], l = Math.hypot(gx, gy) + 1e-3, e = Math.min(9 * dt, 0.15); u[i] += gy / l * w * e; v[i] -= gx / l * w * e
+  }
+  for (let y = 1; y < GH - 1; y++) for (let x = 1; x < GW - 1; x++) { const i = I(x, y); dv[i] = open[i] ? 0.5 * ((open[i + 1] ? u[i + 1] : 0) - (open[i - 1] ? u[i - 1] : 0) + (open[i + GW] ? v[i + GW] : 0) - (open[i - GW] ? v[i - GW] : 0)) : 0 }
+  for (let q = 0; q < 16; q++) for (let y = 1; y < GH - 1; y++) for (let x = 1 + ((y + q) & 1); x < GW - 1; x += 2) { const i = I(x, y); if (!open[i]) continue; const c = pr[i]; pr[i] = c + 1.6 * (((open[i - 1] ? pr[i - 1] : c) + (open[i + 1] ? pr[i + 1] : c) + (open[i - GW] ? pr[i - GW] : c) + (open[i + GW] ? pr[i + GW] : c) - dv[i]) * 0.25 - c) }
+  for (let y = 1; y < GH - 1; y++) for (let x = 1; x < GW - 1; x++) { const i = I(x, y); if (!open[i]) { u[i] = v[i] = 0; continue } const c = pr[i]; u[i] -= 0.5 * ((open[i + 1] ? pr[i + 1] : c) - (open[i - 1] ? pr[i - 1] : c)); v[i] -= 0.5 * ((open[i + GW] ? pr[i + GW] : c) - (open[i - GW] ? pr[i - GW] : c)) }
+  // silt settles and becomes sand again, right where it comes down
+  const fall = 1.5 * dt
+  for (let x = 1; x < GW - 1; x++) for (let y = GH - 2; y > 0; y--) { const i = I(x, y); if (!open[i]) { s[i] = 0; continue } const a = s1[i]; if (!open[i + GW] && a > 0.002) { const c0 = (x * F / C) | 0, d = a * fall * 3.5; for (let q = 0; q < 4; q++) { const c = clamp(c0 + q, 0, CN - 1); sand[c] += d; wash[c] = Math.min(1, wash[c] + d * 0.4) } } const n = a + (open[i - GW] ? s1[i - GW] : 0) * fall - a * fall; s[i] = n < 1e-9 ? 0 : n }      // clear water is 0, not 1e-40: some chips are a hundred times slower with numbers that small
+}
+const vel = (x, y, o) => { const X = clamp(x / F - 0.5, 0, GW - 1.01), Y = clamp(y / F - 0.5, 0, GH - 1.01), a = X | 0, b = Y | 0, f = X - a, q = Y - b, j = I(a, b); o[0] = lerp(lerp(u[j], u[j + 1], f), lerp(u[j + GW], u[j + GW + 1], f), q); o[1] = lerp(lerp(v[j], v[j + 1], f), lerp(v[j + GW], v[j + GW + 1], f), q); return o }
+const push = (x, y, fx, fy, r) => { const cx = x / F | 0, cy = y / F | 0; for (let b = -r; b <= r; b++) for (let a = -r; a <= r; a++) { const X = cx + a, Y = cy + b; if (X < 1 || Y < 1 || X > GW - 2 || Y > GH - 2) continue; const w = Math.max(0, 1 - Math.hypot(a, b) / (r + 0.6)), i = I(X, Y); if (open[i]) { u[i] += fx * w; v[i] += fy * w } } }
+const V = [0, 0]
+const bub = (x, y, n = 1, vx = 0, vy = 0) => { for (let i = 0; i < n && bubbles.length < 260; i++) bubbles.push({ x: x + rand(-5, 5), y: y + rand(-5, 5), vx: vx + rand(-14, 14), vy: vy + rand(-14, 14), r: rand(1.4, 5), w: rand(TAU), t: 0 }) }
+const spill = (x, y, vx, vy) => { if (grains.length < 1300) grains.push({ x, y, vx, vy, r: rand(0.7, 1.9), c: randi(0, 2), t: 0 }) }
+
+// the cloud you see: fine silt carried by that same water, on the graphics card, four times finer than the fluid
+function makeCloud() {
+  const cv = document.createElement('canvas'), gl = cv.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, powerPreference: 'high-performance' })
+  if (!gl) return null
+  gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
+  const W = GW * 4, H = GH * 4, mk = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error('shader: ' + gl.getShaderInfoLog(o)); return o }
+  const prog = (frag) => { const p = gl.createProgram(); gl.attachShader(p, mk(gl.VERTEX_SHADER, '#version 300 es\nin vec2 a;out vec2 v;void main(){v=a*.5+.5;gl_Position=vec4(a,0,1);}')); gl.attachShader(p, mk(gl.FRAGMENT_SHADER, '#version 300 es\nprecision highp float;precision highp sampler2D;in vec2 v;out vec4 O;uniform sampler2D D,U,B;const vec2 W=vec2(' + WW + '.,' + WH + '.),px=1./vec2(' + W + '.,' + H + '.);\n' + K.LOD0 + K.GLSL + frag)); gl.bindAttribLocation(p, 0, 'a'); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); const loc = {}; gl.useProgram(p); ['D', 'U', 'B'].forEach((n, i) => gl.uniform1i(gl.getUniformLocation(p, n), i)); return { p, l: (n) => (n in loc ? loc[n] : (loc[n] = gl.getUniformLocation(p, n))) } }
+  const carry = prog(`uniform float dt,t;uniform vec4 S[12];
+    vec4 cr(vec2 uv){vec2 q=uv/px-.5,f=fract(q),c=floor(q)+.5;vec2 a=f*(-.5+f*(1.-.5*f)),b=1.+f*f*(-2.5+1.5*f),d=f*(.5+f*(2.-1.5*f)),e=f*f*(-.5+.5*f),m=b+d,p0=(c-1.)*px,p1=(c+d/m)*px,p3=(c+2.)*px;
+      vec4 r=texture(D,vec2(p1.x,p0.y))*m.x*a.y+texture(D,vec2(p0.x,p1.y))*a.x*m.y+texture(D,p1)*m.x*m.y+texture(D,vec2(p3.x,p1.y))*e.x*m.y+texture(D,vec2(p1.x,p3.y))*m.x*e.y;return max(r/(m.x*a.y+a.x*m.y+m.x*m.y+e.x*m.y+m.x*e.y),0.);}
+    vec2 curl(vec2 p){const float e=.14;return vec2(vn(p+vec2(0,e))-vn(p-vec2(0,e)),vn(p-vec2(e,0))-vn(p+vec2(e,0)))/(2.*e);}
+    vec2 flow(vec2 uv){vec2 z=vec2(${GW}.,${GH}.),q=uv*z-.5,f=fract(q),c=floor(q)+.5,a=1.-f,f2=f*f,w0=a*a*a/6.,w3=f*f2/6.,w1=2./3.-f2+.5*f*f2,w2=1.-w0-w1-w3,g0=w0+w1,g1=w2+w3,h0=c-1.+w1/g0,h1=c+1.+w3/g1;
+      return (texture(U,h0/z).xy*g0.x+texture(U,vec2(h1.x,h0.y)/z).xy*g1.x)*g0.y+(texture(U,vec2(h0.x,h1.y)/z).xy*g0.x+texture(U,h1/z).xy*g1.x)*g1.y;}
+    void main(){vec2 P=v*W,w=flow(v);float sp=length(w);
+      w+=(curl(P*.0105+vec2(t*.07,-t*.05))+.55*curl(P*.031+vec2(-t*.16,t*.13)))*(8.+min(sp*.42,95.));
+      w.x+=9.*sin(t*.13)+5.*sin(t*.31+P.y*.004);
+      float under=P.y-texture(B,vec2(v.x,.5)).r;
+      float a=cr((P-(w+vec2(0,24))*dt)/W).r,b=cr((P-(w+vec2(0,7))*dt)/W).g;vec2 h=(P-(w+vec2(0,7))*dt)/W,e=px*1.7;
+      b=mix(b,.25*(texture(D,h+e).g+texture(D,h-e).g+texture(D,h+vec2(e.x,-e.y)).g+texture(D,h-vec2(e.x,-e.y)).g),.1);
+      float g=1.-.14*smoothstep(6.,44.,under);a*=g*(1.-.13*dt);b*=g*(1.-.085*dt);b=max(b-.0022*dt,0.);
+      if(under<12.)for(int i=0;i<12;i++){if(S[i].w<=0.)break;vec2 d=(P-S[i].xy)/S[i].z;float k=dot(d,d);if(k>4.)continue;k=exp(-k*1.5)*S[i].w*(.35+1.3*vn(P*.045+vec2(t*4.,t*3.)));a+=k;b+=k*.9;}
+      O=vec4(min(a,3.2),min(b,2.2),0,1);}`)
+  const show = prog(`uniform vec4 cam;uniform vec4 lamp;uniform float glow;
+    float den(vec2 p){vec4 d=texture(D,p/W);return d.r+d.g*.85;}
+    float soft(vec2 p,float r){float q=r*.7;return .125*(den(p+vec2(r,0))+den(p-vec2(r,0))+den(p+vec2(0,r))+den(p-vec2(0,r))+den(p+vec2(q,q))+den(p-vec2(q,q))+den(p+vec2(q,-q))+den(p-vec2(q,-q)));}
+    void main(){vec2 p=cam.xy+vec2(v.x,1.-v.y)*cam.zw;float s1=soft(p,13.),s2=soft(p,30.),d=den(p)*.5+s1*.4+s2*.32;if(d<.004){O=vec4(0);return;}
+      float sh=0.,l=12.;for(int i=0;i<6;i++){sh+=den(p+vec2(-.22,-1.)*l)*l;l*=1.6;}
+      float up=soft(p+vec2(-8,-22),12.),dn=soft(p+vec2(8,22),12.),sun=exp(-sh*.0062)*clamp(.86+(dn-up)/(d+.5)*.42,.45,1.25);
+      vec3 c=mix(vec3(.58,.45,.37),vec3(.98,.84,.6),clamp(sun,0.,1.));
+      c=mix(vec3(.36,.56,.58),c,smoothstep(0.,.55,d));
+      vec2 r=p-lamp.xy;float L=length(r)+1.,k=dot(r/L,lamp.zw),oc=0.;for(int i=1;i<5;i++)oc+=den(lamp.xy+r*float(i)*.2);
+      c+=vec3(1.,.74,.4)*glow*(smoothstep(.9,.99,k)*exp(-L/260.)*.5*smoothstep(0.,90.,L)*exp(-oc*L*.0018)+.16*exp(-L*L/9000.));
+      float under=p.y-texture(B,vec2(p.x/W.x,.5)).r,a=(1.-exp(-d*1.25))*.93*(1.-smoothstep(-8.,26.,under));
+      O=vec4(min(c,vec3(1.1))*a,a);}`)
+  const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW); gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+  const tex = (w, h, i, f, ty) => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, i, w, h, 0, f, ty, null); for (const [k, q] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, q); return t }
+  gl.activeTexture(gl.TEXTURE1); const water = tex(GW, GH, gl.RG16F, gl.RG, gl.FLOAT), wd = new Float32Array(N * 2)
+  gl.activeTexture(gl.TEXTURE2); const bed = tex(CN, 1, gl.R16F, gl.RED, gl.FLOAT), bd = new Float32Array(CN)
+  gl.activeTexture(gl.TEXTURE0); const dye = [0, 1].map(() => { const t = tex(W, H, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT), f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); return { t, f } }), src = new Float32Array(48)
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return null
+  const flat = K.canvas(2, 2).getContext('2d')        // the cloud is drawn twice a picture; in Firefox each trip out of WebGL costs 5 ms, so it is fetched once
+  return {
+    cv,
+    size(w, h) { cv.width = flat.canvas.width = Math.max(2, Math.round(w * 0.6)); cv.height = flat.canvas.height = Math.max(2, Math.round(h * 0.6)) },
+    step(dt, t) {
+      for (let i = 0, j = 0; i < N; i++) { wd[j++] = u[i]; wd[j++] = v[i] } for (let i = 0; i < CN; i++) bd[i] = rock[i] - sand[i]
+      src.fill(0); puffs.forEach((p, i) => src.set(p, i * 4)); puffs.length = 0
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, water); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, GW, GH, gl.RG, gl.FLOAT, wd)
+      gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, bed); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CN, 1, gl.RED, gl.FLOAT, bd)
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, dye[0].t); gl.bindFramebuffer(gl.FRAMEBUFFER, dye[1].f); gl.viewport(0, 0, W, H); gl.useProgram(carry.p)
+      gl.uniform1f(carry.l('dt'), dt); gl.uniform1f(carry.l('t'), t); gl.uniform4fv(carry.l('S'), src); gl.drawArrays(gl.TRIANGLES, 0, 3); dye.reverse()
+    },
+    draw(cx = 0, cy = 0) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, cv.width, cv.height); gl.useProgram(show.p); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, dye[0].t)
+      gl.uniform4f(show.l('cam'), cx, cy, vw, vh); gl.uniform4f(show.l('lamp'), sub.x + Math.cos(sub.aim) * 24, sub.y + 6 + Math.sin(sub.aim) * 24, Math.cos(sub.aim), Math.sin(sub.aim)); gl.uniform1f(show.l('glow'), 0.55); gl.drawArrays(gl.TRIANGLES, 0, 3)
+      flat.globalCompositeOperation = 'copy'; flat.drawImage(cv, 0, 0); return flat.canvas
+    },
+  }
+}
+
+// where the stream from the nozzle meets the bed, or 0 when that is out of reach
+function meet(x, y, ax, ay) { for (let q = 6; q < 340; q += 6) if (y + ay * q > bedY(x + ax * q) - 4) return q; return 0 }
+function erode(ax, ay, pw, dt) {                   // sand is lifted into the water
+  const q = reach.q, X = reach.x, R = 38 + q * 0.13, c = X / C | 0, n = R / C | 0; let hit = 0
+  for (let d = -n; d <= n; d++) {
+    const i = c + d; if (i < 2 || i > CN - 3 || sand[i] <= 0) continue
+    const m = Math.min(sand[i], (1 - (d / n) ** 2) * pw * dt * (1 - q / 460)); sand[i] -= m; wash[i] = 1; hit += m
+    const gx = clamp(i * C / F | 0, 1, GW - 2), gy = clamp((bedY(i * C) / F | 0) - 1, 1, GH - 2), k = I(gx, gy); if (open[k]) { s[k] = Math.min(3, s[k] + m * 0.0816); u[k] += ax * m * 26 + d * 0.8; v[k] -= m * 40 }
+    if (Math.random() < m * 0.3) spill(i * C, bedY(i * C) - 3, ax * rand(20, 200) + d * rand(3, 11), -rand(40, 250))
+  }
+  if (hit > 0.2) { puff(X + rand(-R, R) * 0.6, bedY(X) - 14, R * rand(0.6, 1), clamp(hit * 0.024, 0, 0.26)); lure.x = X; lure.y = reach.y; lure.t = 0 }
+  return hit
+}
+
+function update(dt, g) {
+  tick++; const p = g.p, wx = p.x / zoom + cam.x, wy = p.y / zoom + cam.y, slow = tick & 1
+  const ix = g.key('KeyD', 'ArrowRight') - g.key('KeyA', 'ArrowLeft'), iy = g.key('KeyS', 'ArrowDown') - g.key('KeyW', 'ArrowUp', 'Space'), l = Math.hypot(ix, iy) || 1
+  // swim: quick to answer, then it glides
+  vel(sub.x, sub.y, V); const go = ix || iy
+  sub.vx += (ix / l * 980 + (V[0] - sub.vx) * 0.7) * dt; sub.vy += (iy / l * 900 + (V[1] - sub.vy) * 0.7 + Math.sin(g.t * 1.3) * 7) * dt; const dr = Math.exp(-(go ? 1.75 : 1.3) * dt); sub.vx *= dr; sub.vy *= dr
+  sub.x += sub.vx * dt; sub.y += sub.vy * dt; if (sub.x < 70 || sub.x > WW - 70) { sub.x = clamp(sub.x, 70, WW - 70); sub.vx *= -0.3 } if (sub.y < 130) { sub.y = 130; sub.vy = Math.abs(sub.vy) * 0.3 }
+  const fl = Math.min(bedY(sub.x - 26), bedY(sub.x), bedY(sub.x + 26)) - 27
+  if (sub.y > fl) { if (sub.vy > 80) { A.thud(clamp(sub.vy * 0.0008, 0.08, 0.24), 80); bub(sub.x, sub.y + 20, 5); g.shake(0.1); sub.sq.kick(sub.vy * 0.012); puff(sub.x - 24, fl + 22, 26, 0.7); puff(sub.x + 24, fl + 22, 26, 0.7); for (let i = 0; i < 16; i++) spill(sub.x + rand(-30, 30), fl + 20, rand(-120, 120), -rand(20, 110)) } sub.y = fl; sub.vy = Math.min(0, sub.vy * -0.25); sub.vx *= Math.exp(-1.5 * dt) }
+  if (Math.hypot(wx - sub.x, wy - sub.y) > 22) sub.aim += K.angle(sub.aim, Math.atan2(wy - sub.y - 8, wx - sub.x)) * (1 - Math.exp(-38 * dt))
+  const ax = Math.cos(sub.aim), ay = Math.sin(sub.aim); if (Math.abs(ax) > 0.22) sub.side = ax > 0 ? 1 : -1; sub.face = damp(sub.face, sub.side, 13, dt)
+  sub.roll.to = clamp(sub.vx / 1000 + sub.vy / 1500 * sub.side, -0.42, 0.42); sub.roll.step(dt); sub.sq.step(dt); sub.back.to = p.l ? -5 : 0; sub.back.step(dt)
+  const sp = Math.hypot(sub.vx, sub.vy); sub.prop += dt * (3 + sp * 0.09); if (sp > 60 && Math.random() < 0.13) bub(sub.x - sub.side * 40, sub.y + 4, 1, -sub.vx * 0.2, 0)
+  if (go && slow) { push(sub.x - ix * 34, sub.y - iy * 24, -ix * 40, -iy * 40, 1); const h = fl + 27 - sub.y; if (h < 78) puff(sub.x - ix * 26 + rand(-14, 14), fl + 24, 20, 0.05 * (1 - h / 90)) }   // the propeller stirs the floor
+  const mx = sub.x + ax * 32, my = sub.y + 8 + ay * 32; reach.q = meet(mx, my, ax, ay); if (reach.q) { reach.x = mx + ax * reach.q; reach.y = my + ay * reach.q } reach.on = damp(reach.on, reach.q ? 1 : 0, 14, dt); let hit = 0
+  if (p.l) {                                      // blow: a real stream in the water, and it kicks back
+    const P = g.feel.jet; for (let q = 0; q < 4; q++) push(mx + ax * q * 13, my + ay * q * 13, ax * 55 * P, ay * 55 * P, 1); sub.vx -= ax * 170 * P * dt; sub.vy -= ay * 170 * P * dt
+    if (reach.q) hit = erode(ax, ay, 118 * P, dt); if (Math.random() < 0.28) bub(mx, my, 1, ax * 420, ay * 420); if (hit > 0.4) g.shake(0.008)
+    for (let q = 0; q < 2; q++) { const a = sub.aim + rand(-0.13, 0.13), w = rand(620, 980); streaks.push({ x: mx + rand(-4, 4), y: my + rand(-4, 4), vx: Math.cos(a) * w, vy: Math.sin(a) * w, t: 0, life: rand(0.24, 0.5), in: 0 }) }
+    if (p.lp) A.hit({ f: 1300, f2: 420, q: 0.6, g: 0.12, d: 0.12 })
+  } else if (p.r) {
+    if (slow) for (let q = 1; q < 7; q++) push(mx + ax * q * 20, my + ay * q * 20, -ax * 34, -ay * 34, 1)
+    if (Math.random() < 0.5) { const a = sub.aim + rand(-0.55, 0.55), q = rand(120, 320); streaks.push({ x: mx + Math.cos(a) * q, y: my + Math.sin(a) * q, vx: 0, vy: 0, t: 0, life: 1.2, in: 1 }) }
+    if (p.rp) A.hit({ f: 300, f2: 700, q: 0.8, g: 0.09, d: 0.16 })
+  }
+  jet.set(p.l ? 0.1 : p.r ? 0.055 : 0, p.l ? 560 + Math.min(hit, 9) * 45 : 300); hum.set(0.014 + sp * 0.00008, 110 + sp * 0.15); rumble.set(clamp(hit * 0.03, 0, 0.17))
+  if (slow) {
+    const d2 = dt * 2; flow(d2); solids(); soften(0.6); const m = slide(0.4 * g.feel.loose); for (let i = 0; i < CN; i++) wash[i] = wash[i] < 1e-6 ? 0 : wash[i] * 0.985
+    if (m > 6 && A.limit('sl', 70)) A.hit({ f: rand(800, 1500), f2: 450, q: 0.5, g: clamp(m * 0.0008, 0.008, 0.04), d: 0.1 })
+    if (tick % 60 === 1) tide(); sway(d2, g); if (cloud) cloud.step(d2, g.t); else puffs.length = 0
+  }
+  lure.t += dt
+
+  for (let i = grains.length - 1; i >= 0; i--) { const b = grains[i]; b.t += dt; vel(b.x, b.y, V); b.vx += (V[0] - b.vx) * 3.2 * dt; b.vy += ((V[1] - b.vy) * 3.2 + 170) * dt; b.x += b.vx * dt; b.y += b.vy * dt; if (b.y > bedY(b.x) || b.t > 6) { grains[i] = grains[grains.length - 1]; grains.pop() } }
+  for (let i = bubbles.length - 1; i >= 0; i--) { const b = bubbles[i]; b.t += dt; b.w += dt * 6; vel(b.x, b.y, V); b.vx += (V[0] - b.vx) * 4 * dt; b.vy += ((V[1] - 62 - b.r * 9 - b.vy) * 3.4) * dt; b.x += (b.vx + Math.sin(b.w) * 13) * dt; b.y += b.vy * dt; if (b.y < 16 || b.t > 9 || b.y > bedY(b.x)) bubbles.splice(i, 1) }
+  for (let i = streaks.length - 1; i >= 0; i--) {
+    const b = streaks[i]; b.t += dt; let done = b.t > b.life
+    if (b.in) { const dx = mx - b.x, dy = my - b.y, d = Math.hypot(dx, dy) || 1, w = 160 + (330 - Math.min(330, d)) * 1.7; b.vx = damp(b.vx, dx / d * w, 9, dt); b.vy = damp(b.vy, dy / d * w, 9, dt); if (d < 14 || !p.r || p.l) done = true } else { const k = Math.exp(-2.4 * dt); b.vx *= k; b.vy *= k; if (b.y > bedY(b.x)) done = true }
+    b.x += b.vx * dt; b.y += b.vy * dt; if (done) { streaks[i] = streaks[streaks.length - 1]; streaks.pop() }
+  }
+  for (const f of fish) {
+    let cx = 0, cy = 0, vx = 0, vy = 0, n = 0, sx = 0, sy = 0; for (const o of fish) { if (o === f || o.sc !== f.sc) continue; const dx = o.x - f.x, dy = o.y - f.y, d = dx * dx + dy * dy; if (d > 26000) continue; n++; cx += dx; cy += dy; vx += o.vx; vy += o.vy; if (d < 640) { sx -= dx; sy -= dy } }
+    if (n) { f.vx += (cx / n * 0.5 + (vx / n - f.vx) * 1.1 + sx * 1.5) * dt; f.vy += (cy / n * 0.5 + (vy / n - f.vy) * 1.1 + sy * 1.5) * dt }
+    const dx = f.x - sub.x, dy = f.y - sub.y, d = Math.hypot(dx, dy) || 1; if (d < 120) { f.vx += dx / d * (120 - d) * 9 * dt; f.vy += dy / d * (120 - d) * 9 * dt } vel(f.x, f.y, V); f.fear = damp(f.fear, clamp(Math.hypot(V[0], V[1]) / 60), 3, dt)
+    const lx = lure.x - f.x, ly = lure.y - 90 - f.y, ld = Math.hypot(lx, ly); if (lure.t > 1.4 && lure.t < 12 && ld < 1100) { f.vx += lx / (ld + 60) * 95 * dt; f.vy += ly / (ld + 60) * 95 * dt }        // stirred sand is a meal
+    f.vx += (Math.sin(g.t * 0.21 + f.sc * 2) * 34 + V[0] * 2.6) * dt; f.vy += (K.noise(f.sc * 3, g.t * 0.14) * 60 + V[1] * 2.6 + (240 - f.y) * 0.04) * dt; const t = bedY(f.x); if (f.y > t - 70) f.vy -= (f.y - t + 70) * 5 * dt; if (f.x < 160) f.vx += (160 - f.x) * 4 * dt; if (f.x > WW - 160) f.vx -= (f.x - WW + 160) * 4 * dt; if (f.y < 90) f.vy += (90 - f.y) * 5 * dt
+    const v2 = Math.hypot(f.vx, f.vy) || 1, want = 46 + f.fear * 170; f.vx *= 1 + (want / v2 - 1) * dt * 1.4; f.vy *= (1 + (want / v2 - 1) * dt * 1.4) * (1 - 0.5 * dt); f.x = clamp(f.x + f.vx * dt, 20, WW - 20); f.y = Math.max(24, f.y + f.vy * dt); f.w += dt * (6 + v2 * 0.09); if (Math.abs(f.vx) > 16) f.to = f.vx < 0 ? -1 : 1; f.d = damp(f.d, f.to, 16, dt)
+  }
+  // things that lie in the sand
+  for (const f of finds) {
+    if (f.got) { f.got += dt; continue } const t = bedY(f.x)
+    if (f.in) { if (f.y - f.r * 0.25 < t) { f.in = false; f.vy = -70; f.va = rand(-3, 3); A.pluck(5, { g: 0.09, send: 0.6, d: 0.7 }); A.pluck(8, { g: 0.07, send: 0.6, d: 0.9, when: 0.09 }); bub(f.x, f.y, 14); puff(f.x, f.y, f.r * 1.6, 0.5); for (let i = 0; i < 12; i++) spark.push({ x: f.x, y: f.y, a: i / 12 * TAU, t: 0 }) } continue }
+    vel(f.x, f.y, V); const heavy = f.k === 'anchor' || f.k === 'chest' ? 0.45 : 1; f.vx += (V[0] - f.vx) * 2.4 * heavy * dt; f.vy += ((V[1] - f.vy) * 2.4 * heavy + 85) * dt; f.va += (V[0] * 0.012 - f.va * 1.4 - f.a * 1.2) * dt
+    const dx = mx - f.x, dy = my - f.y, d = Math.hypot(dx, dy) || 1
+    if (p.r && !p.l && (d < 350 && (dx * -ax + dy * -ay) / d > 0.6 || d < 420 && Math.hypot(f.x - wx, f.y - wy) < 70)) { const w = 130 + (350 - Math.min(350, d)) * 1.5, k = 1 - Math.exp(-(3 + 5 * heavy) * dt); f.vx += (dx / d * w + sub.vx - f.vx) * k; f.vy += (dy / d * w + sub.vy - f.vy) * k; f.va += dt * 5 }
+    f.x += f.vx * dt; f.y += f.vy * dt; f.a += f.va * dt; if (f.y > bedY(f.x) - f.r * 0.5) { if (f.vy > 60) puff(f.x, f.y, f.r, 0.25); f.y = bedY(f.x) - f.r * 0.5; f.vy *= -0.2; f.vx *= 1 - 3 * dt }
+    if (d < 34 || Math.hypot(f.x - sub.x, f.y - sub.y) < 40) { f.got = 0.001; f.n = shelf++; sub.sq.kick(5); for (let i = 0; i < 4; i++) A.pluck(shelf % 5 + [0, 2, 4, 7][i], { when: i * 0.07, g: 0.11, send: 0.5 }); bub(sub.x, sub.y, 16); g.say(shelf === finds.length ? 'All ' + shelf + ' on board. The sea is hiding new ones.' : `${{ pearl: 'A pearl', amphora: 'An amphora', star: 'A sea star', coin: 'An old coin', shell: 'A shell', anchor: 'An anchor', chest: 'A sea chest' }[f.k]}. ${shelf} of ${finds.length} on board.`) }
+  }
+  if (shelf === finds.length && finds.every((f) => f.got > 5)) hide()
+  for (let i = spark.length - 1; i >= 0; i--) if ((spark[i].t += dt * 1.5) > 1) spark.splice(i, 1)
+  cam.x = damp(cam.x, clamp(sub.x + (wx - sub.x) * 0.2 + sub.vx * 0.3 - vw / 2, 0, WW - vw), 3, dt); cam.y = damp(cam.y, clamp(Math.min(sub.y + (wy - sub.y) * 0.14 + sub.vy * 0.15 - vh * 0.52, Math.max(bedY(sub.x), bedY(sub.x - 260), bedY(sub.x + 260)) + 170 - vh), 0, WH - vh), 3, dt)
+}
+function sway(dt, g) {
+  for (const k of kelp) {
+    if (Math.abs(k.x - sub.x) > 1300) continue; const q = k.p; q[0].x = k.x; q[0].y = Math.max(q[0].y, Math.min(bedY(k.x) + 8, q[0].y + 40 * dt))
+    for (let j = 1; j < k.n; j++) { const a = q[j]; vel(a.x, a.y, V); let vx = (a.x - a.px) * 0.94, vy = (a.y - a.py) * 0.94; a.px = a.x; a.py = a.y; const dx = a.x - sub.x, dy = a.y - sub.y, d = Math.hypot(dx, dy) || 1; if (d < 46) { vx += dx / d * (46 - d) * 0.12; vy += dy / d * (46 - d) * 0.06 } a.x += vx + (clamp(V[0], -260, 260) * 2.4 + Math.sin(g.t * 0.8 + j * 0.24 + k.x) * 13) * dt * dt * 6; a.y += vy + (clamp(V[1], -260, 260) * 2 - 95) * dt * dt * 6 }
+    for (let it = 0; it < 4; it++) {
+      for (let j = 1; j < k.n; j++) { const a = q[j - 1], b = q[j], dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1, f = (d - k.L) / d * (j === 1 ? 1 : 0.5); b.x -= dx * f; b.y -= dy * f; if (j > 1) { a.x += dx * f; a.y += dy * f } }
+      for (let j = 2; j < k.n; j++) { const a = q[j - 2], b = q[j], dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1, m = k.L * 1.78; if (d < m) { const f = (d - m) / d * 0.35; b.x -= dx * f; b.y -= dy * f; if (j > 2) { a.x += dx * f; a.y += dy * f } } }     // a stem bends, it does not fold
+    }
+  }
+}
+
+function render(ctx, g) {
+  const cx = cam.x - g.sx, cy = cam.y - g.sy, x0 = Math.max(0, cx / C - 2 | 0), x1 = Math.min(CN - 1, (cx + vw) / C + 3 | 0)
+  ctx.save(); ctx.scale(zoom, zoom)
+  if (!bg) {
+    bg = K.canvas(4, 512, (k) => { const q = k.createLinearGradient(0, 0, 0, 512); q.addColorStop(0, '#62c4c2'); q.addColorStop(0.25, '#2f8ea3'); q.addColorStop(0.6, '#1b5a80'); q.addColorStop(1, '#143861'); k.fillStyle = q; k.fillRect(0, 0, 4, 512) })
+    beam = K.canvas(96, 256, (k) => { const im = k.createImageData(96, 256); for (let y = 0; y < 256; y++) for (let x = 0; x < 96; x++) { const j = (y * 96 + x) * 4; im.data[j] = 190; im.data[j + 1] = 245; im.data[j + 2] = 225; im.data[j + 3] = 255 * Math.sin(x / 95 * Math.PI) ** 2 * (1 - y / 255) } k.putImageData(im, 0, 0) })
+    cone = K.canvas(320, 256, (k) => { const im = k.createImageData(320, 256); for (let y = 0; y < 256; y++) for (let x = 0; x < 320; x++) { const j = (y * 320 + x) * 4, X = x + 3, Y = y - 127.5, a = Math.abs(Math.atan2(Y, X)) / 0.36, d = Math.hypot(X, Y) / 316; im.data[j] = 255; im.data[j + 1] = 234; im.data[j + 2] = 184; im.data[j + 3] = 255 * K.smooth(1, 0.1, a) * Math.max(0, 1 - d) ** 1.35 } k.putImageData(im, 0, 0) })
+  }
+  ctx.drawImage(bg, 0, cy / WH * 220, 4, 292, 0, 0, vw, vh)
+  // far reefs
+  for (let k = 0; k < 3; k++) { const par = 0.22 + k * 0.2; ctx.fillStyle = ['#2b7f97', '#226a88', '#1b5879'][k]; ctx.beginPath(); ctx.moveTo(0, vh); for (let x = 0; x <= vw + 16; x += 16) { const X = x + cx * par, y = 470 + k * 82 - cy * (0.25 + k * 0.22) + 150 * par + K.fbm(X * 0.0036, k * 7 + 2, 3) * 330 - Math.max(0, K.noise(X * 0.009, k * 3 + 9)) * 160; ctx.lineTo(x, y) } ctx.lineTo(vw + 16, vh); ctx.fill() }
+  ctx.translate(-cx, -cy)
+  ctx.globalCompositeOperation = 'lighter'; for (const r of rays) { const X = r.x + Math.sin(g.t * 0.13 + r.p) * 60; ctx.save(); ctx.globalAlpha = 0.15 + 0.08 * Math.sin(g.t * 0.4 + r.p * 3); ctx.transform(1, 0, 0.26, 1, X, 0); ctx.drawImage(beam, 0, -10, r.w * 1.5, 1050); ctx.restore() }
+  ctx.save(); ctx.translate(sub.x + Math.cos(sub.aim) * 20, sub.y + 8 + Math.sin(sub.aim) * 20); ctx.rotate(sub.aim); ctx.globalAlpha = 0.42; ctx.drawImage(cone, -6, -272, 680, 544); ctx.restore(); ctx.globalCompositeOperation = 'source-over'
+  for (const k of kelp) if (!k.front) drawKelp(ctx, k, cx)
+  for (const f of fish) { if (f.x < cx - 30 || f.x > cx + vw + 30) continue; const a = Math.atan2(f.vy, Math.abs(f.vx) + 12), w = Math.sin(f.w) * 0.4; ctx.save(); ctx.translate(f.x, f.y); ctx.scale((Math.abs(f.d) < 0.35 ? 0.35 * f.to : f.d) * f.z, f.z); ctx.rotate(clamp(a, -1.05, 1.05)); ctx.fillStyle = f.c2; ctx.beginPath(); ctx.moveTo(-8, 0); ctx.lineTo(-17, -6 + w * 7); ctx.lineTo(-17, 6 + w * 7); ctx.fill(); ctx.fillStyle = f.c; ctx.beginPath(); ctx.ellipse(0, 0, 11, 5.6, 0, 0, TAU); ctx.fill(); ctx.fillStyle = '#ffffff70'; ctx.beginPath(); ctx.ellipse(1, 2, 8, 2, 0, 0, TAU); ctx.fill(); ctx.fillStyle = '#1b2433'; ctx.beginPath(); ctx.arc(6, -1, 1.5, 0, TAU); ctx.fill(); ctx.restore() }
+  drawBed(ctx, g, x0, x1)
+  // bubbles, two batches
+  ctx.strokeStyle = 'rgba(220,250,250,.6)'; ctx.lineWidth = 1.2; ctx.beginPath(); for (const b of bubbles) { ctx.moveTo(b.x + b.r, b.y); ctx.arc(b.x, b.y, b.r, 0, TAU) } ctx.stroke(); ctx.fillStyle = 'rgba(255,255,255,.6)'; for (const b of bubbles) ctx.fillRect(b.x - b.r * 0.4, b.y - b.r * 0.5, 1.4, 1.4)
+  // the stream itself
+  if (streaks.length) { ctx.lineCap = 'round'; ctx.lineWidth = 2.6; ctx.strokeStyle = g.p.r && !g.p.l ? 'rgba(255,232,180,.42)' : 'rgba(224,252,255,.36)'; ctx.beginPath(); for (const b of streaks) { ctx.moveTo(b.x, b.y); ctx.lineTo(b.x - b.vx * 0.034, b.y - b.vy * 0.034) } ctx.stroke() }
+  const cc = cloud && cloud.draw(cx, cy); if (cc) { ctx.imageSmoothingQuality = 'medium'; ctx.drawImage(cc, cx, cy, vw, vh) }
+  for (const f of finds) if (!f.in && !f.got) { K.stamp(ctx, '#ffe9b0', f.x, f.y, f.r * 2.8, 0.34 + 0.12 * Math.sin(g.t * 3 + f.ph)); drawFind(ctx, f) }      // free things shine through the cloud
+  drawSub(ctx, g)
+  for (const k of kelp) if (k.front) drawKelp(ctx, k, cx)
+  if (cc) { ctx.globalAlpha = 0.28; ctx.drawImage(cc, cx, cy, vw, vh); ctx.globalAlpha = 1 }       // a thin veil in front, the boat stays readable
+  for (let c = 0; c < 3; c++) { ctx.fillStyle = ['#f6dca4', '#e0b878', '#fff0c8'][c]; ctx.beginPath(); for (const b of grains) if (b.c === c) ctx.rect(b.x - b.r, b.y - b.r, b.r * 2, b.r * 2); ctx.fill() }
+  for (const p of spark) { const r = 14 + K.easeOut(p.t) * 46; ctx.strokeStyle = `rgba(255,240,184,${1 - p.t})`; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(p.x + Math.cos(p.a) * r, p.y + Math.sin(p.a) * r); ctx.lineTo(p.x + Math.cos(p.a) * (r + 11), p.y + Math.sin(p.a) * (r + 11)); ctx.stroke() }
+  // drifting plankton gives the water a scale
+  ctx.fillStyle = 'rgba(220,250,235,.2)'; for (let i = 0; i < 90; i++) { const X = i * 197.3 + g.t * (3 + i % 5) - cx * (i % 3) * 0.12, Y = i * 83.7 + Math.sin(g.t * 0.3 + i) * 18 - cy * 0.06, z = 1.4 + (i % 4) * 0.4; ctx.fillRect(cx + (((X - cx) % (vw + 60)) + vw + 60) % (vw + 60) - 30, cy + (((Y - cy) % vh) + vh) % vh, z, z) }
+  // what the stream will hit, and the pointer
+  const pull = g.p.r && !g.p.l                      // with both buttons down the jet wins
+  if (reach.on > 0.03 && !pull) { const R = 38 + reach.q * 0.13, a = clamp((reach.x - R) / C | 0, 0, CN - 1), b = clamp((reach.x + R) / C | 0, 0, CN - 1); ctx.strokeStyle = `rgba(255,250,226,${reach.on * (g.p.l ? 0.35 : 0.8)})`; ctx.lineWidth = 3.5; ctx.lineCap = 'round'; ctx.beginPath(); for (let i = a; i <= b; i++) { const y = rock[i] - sand[i] - 5; i === a ? ctx.moveTo(i * C, y) : ctx.lineTo(i * C, y) } ctx.stroke() }
+  const wx = g.p.x / zoom + cam.x, wy = g.p.y / zoom + cam.y; ctx.strokeStyle = pull ? '#ffd98a' : '#fff4dccc'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(wx, wy, g.p.l || g.p.r ? 9 : 13, 0, TAU); ctx.stroke(); ctx.fillStyle = '#fff4dc'; ctx.beginPath(); ctx.arc(wx, wy, 2, 0, TAU); ctx.fill()
+  ctx.restore()
+  // what is on board
+  const gap = Math.min(34, Math.max(16, (g.w / 2 - 270) / 17)); for (const f of finds) if (f.got) { const k = clamp(f.got * 2.4), out = shelf === finds.length ? K.smooth(3.6 + f.n * 0.05, 4.2 + f.n * 0.05, f.got) : 0, x = g.w - 34 - f.n * gap, y = g.h - g.foot - 36 + out * (80 + g.foot); ctx.save(); ctx.translate(lerp((sub.x - cx) * zoom, x, K.easeOut(k)), lerp((sub.y - cy) * zoom, y, K.easeOut(k)) - Math.sin(k * Math.PI) * 120); const z = (gap * 0.33 / f.r) * (1 + Math.sin(k * Math.PI) * 0.9); ctx.scale(z, z); drawFind(ctx, { k: f.k, x: 0, y: 0, a: 0 }); ctx.restore() }
+}
+const line = (ctx, x0, x1, y, ok) => { let pen = false; ctx.beginPath(); for (let i = x0; i <= x1; i++) { if (ok(i)) { pen ? ctx.lineTo(i * C, y(i)) : ctx.moveTo(i * C, y(i)); pen = true } else pen = false } ctx.stroke() }
+function drawBed(ctx, g, x0, x1) {
+  const end = WH + 60, under = (f, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.moveTo(x0 * C, end); for (let i = x0; i <= x1; i++) ctx.lineTo(i * C, f(i)); ctx.lineTo(x1 * C, end); ctx.fill() }
+  under((i) => rock[i] - sand[i], '#cfa368')
+  // old layers stay where they are, so a hole shows its cut
+  ctx.lineWidth = 3.4; ctx.lineCap = 'round'; for (const [d, c] of [[20, '#b98752'], [44, '#ad7a4b'], [70, '#a06d46'], [98, '#93613f']]) { ctx.strokeStyle = c; line(ctx, x0, x1, (i) => top0[i] + d + K.noise(i * 0.05, d) * 9, (i) => { const y = top0[i] + d + K.noise(i * 0.05, d) * 9; return y > rock[i] - sand[i] + 5 && y < rock[i] - 2 }) }
+  for (const q of specks) { if (q.c < x0 || q.c > x1) continue; const y = top0[q.c] + q.d; if (y < rock[q.c] - sand[q.c] + 5 || y > rock[q.c] - 5) continue; ctx.fillStyle = ['#8d6a50', '#efd6a4', '#a9826a'][q.col]; ctx.beginPath(); ctx.ellipse(q.c * C, y, q.r * 1.4, q.r, q.d, 0, TAU); ctx.fill() }
+  under((i) => rock[i], '#3a4469'); under((i) => rock[i] + 16 + K.noise(i * 0.045, 3) * 14, '#303a5e'); under((i) => rock[i] + 74 + K.noise(i * 0.03, 8) * 46, '#283153')
+  ctx.fillStyle = 'rgba(128,146,204,.1)'; for (let i = x0 - (x0 % 14); i <= x1; i += 14) { const h = ((i * 7919) % 97) / 97; ctx.beginPath(); ctx.ellipse(i * C, (rock[i] || WH) + 40 + h * 130, 9 + h * 18, 5 + h * 8, h, 0, TAU); ctx.fill() }
+  // buried things shimmer through
+  for (const f of finds) if (f.in && f.x > x0 * C - 40 && f.x < x1 * C + 40) { const near = clamp(1 - (f.y - bedY(f.x)) / 90), tw = 0.5 + 0.5 * Math.sin(g.t * 2.4 + f.ph); K.stamp(ctx, '#fff0b8', f.x, f.y, 18 + tw * 14, (0.16 + 0.34 * near) * (0.5 + tw * 0.5)); ctx.globalAlpha = 0.16 + near * 0.34; drawFind(ctx, f); ctx.globalAlpha = 1 }
+  // the skin of the sand: a soft lit band, a bright lip with ripples; bare rock keeps a cool edge
+  const has = (i) => sand[i] > 2, rip = (i) => rock[i] - sand[i] + Math.sin(i * 1.05 + K.noise(i * 0.04, 5) * 9) * 1.5 * clamp(sand[i] / 20)
+  ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgba(255,226,160,.28)'; ctx.lineWidth = 12; line(ctx, x0, x1, (i) => rock[i] - sand[i] + 7, (i) => sand[i] > 12); ctx.strokeStyle = '#f7dfa6'; ctx.lineWidth = 3.6; line(ctx, x0, x1, rip, has); ctx.strokeStyle = '#6d7fb0'; ctx.lineWidth = 3; line(ctx, x0, x1, (i) => rock[i], (i) => !has(i))
+}
+function drawKelp(ctx, k, cx) {
+  const q = k.p; if (k.x < cx - 260 || k.x > cx + vw + 260) return; ctx.strokeStyle = k.dark || (k.dark = K.shade(k.hue, -0.25)); ctx.lineWidth = 4; ctx.lineCap = ctx.lineJoin = 'round'; ctx.beginPath(); ctx.moveTo(q[0].x, q[0].y); for (let j = 1; j < k.n - 1; j++) ctx.quadraticCurveTo(q[j].x, q[j].y, (q[j].x + q[j + 1].x) / 2, (q[j].y + q[j + 1].y) / 2); ctx.stroke()
+  // all leaves of one plant in a single path
+  ctx.fillStyle = k.hue; ctx.beginPath(); for (let j = 1; j < k.n; j++) { const a = q[j - 1], b = q[j], an = Math.atan2(b.y - a.y, b.x - a.x) + (j % 2 ? 0.75 : -0.75), l = k.w * 3.1 * (1 - j / k.n * 0.5), w = k.w * 0.95, c = Math.cos(an), s = Math.sin(an), ex = b.x + c * l, ey = b.y + s * l, hx = b.x + c * l * 0.42, hy = b.y + s * l * 0.42; ctx.moveTo(b.x, b.y); ctx.quadraticCurveTo(hx - s * w, hy + c * w, ex, ey); ctx.quadraticCurveTo(hx + s * w, hy - c * w, b.x, b.y) } ctx.fill()
+}
+function drawFind(ctx, f) {
+  ctx.save(); ctx.translate(f.x, f.y); ctx.rotate(f.a); const B = (x, y, w, h, r, c) => { ctx.fillStyle = c; ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill() }, E = (x, y, a, b, c, r = 0) => { ctx.fillStyle = c; ctx.beginPath(); ctx.ellipse(x, y, a, b, r, 0, TAU); ctx.fill() }
+  if (f.k === 'pearl') { E(0, 0, 11, 11, '#f3e8ee'); E(2, 3, 8, 7, '#d9c4dc'); E(0, 0, 8.5, 8.5, '#f9f1f4'); E(-4, -4, 3, 2.3, '#ffffff') }
+  else if (f.k === 'coin') { E(0, 0, 12, 12, '#b57a2a'); E(-1, -1, 11, 11, '#efb949'); E(-1, -1, 8, 8, '#d99a35'); B(-3, -6, 4, 10, 1, '#ffe08a') }
+  else if (f.k === 'star') { ctx.fillStyle = '#ff8d7a'; ctx.beginPath(); for (let i = 0; i < 10; i++) { const a = i / 10 * TAU - Math.PI / 2, r = i % 2 ? 6 : 15; ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r) } ctx.closePath(); ctx.lineJoin = 'round'; ctx.lineWidth = 5; ctx.strokeStyle = '#ff8d7a'; ctx.stroke(); ctx.fill(); for (let i = 0; i < 5; i++) { const a = i / 5 * TAU - Math.PI / 2; E(Math.cos(a) * 8, Math.sin(a) * 8, 1.6, 1.6, '#ffd0b8') } }
+  else if (f.k === 'shell') { ctx.fillStyle = '#f4c6a8'; ctx.beginPath(); ctx.moveTo(0, 11); for (let i = 0; i <= 8; i++) { const a = Math.PI + i / 8 * Math.PI; ctx.lineTo(Math.cos(a) * 14, Math.sin(a) * 13 + (i % 2) * 2) } ctx.fill(); ctx.strokeStyle = '#d08f78'; ctx.lineWidth = 1.6; for (let i = 1; i < 8; i++) { const a = Math.PI + i / 8 * Math.PI; ctx.beginPath(); ctx.moveTo(0, 10); ctx.lineTo(Math.cos(a) * 12, Math.sin(a) * 11); ctx.stroke() } }
+  else if (f.k === 'amphora') { ctx.strokeStyle = '#a85a3c'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(-9, -13, 7, 1.6, 4.9); ctx.stroke(); ctx.beginPath(); ctx.arc(9, -13, 7, -1.8, 1.5); ctx.stroke(); E(0, 3, 13, 17, '#c8724a'); B(-5, -23, 10, 13, 2, '#c8724a'); B(-8, -25, 16, 5, 2, '#dd8a5c'); B(-12, -2, 24, 3, 1, '#7a3a2c'); B(-13, 4, 26, 3, 1, '#f0c08a'); E(-5, 0, 2.4, 9, '#e59a6c') }
+  else if (f.k === 'anchor') { ctx.strokeStyle = '#6d7a94'; ctx.lineWidth = 7; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(0, -20); ctx.lineTo(0, 22); ctx.moveTo(-12, -12); ctx.lineTo(12, -12); ctx.moveTo(-20, 8); ctx.quadraticCurveTo(-15, 23, 0, 23); ctx.quadraticCurveTo(15, 23, 20, 8); ctx.stroke(); ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(0, -26, 5.5, 0, TAU); ctx.stroke() }
+  else { B(-24, -10, 48, 28, 4, '#8a5636'); B(-24, -20, 48, 16, 8, '#a86c44'); B(-17, -20, 5, 38, 1, '#e0ad4a'); B(12, -20, 5, 38, 1, '#e0ad4a'); B(-5, -8, 10, 11, 2, '#ffd36b') }
+  ctx.restore()
+}
+function drawSub(ctx, g) {
+  const f = Math.abs(sub.face) < 0.12 ? 0.12 * sub.side : sub.face, sq = clamp(sub.sq.x * 0.05, -0.15, 0.15); K.stamp(ctx, '#ffd9a0', sub.x, sub.y, 130, 0.26)
+  ctx.save(); ctx.translate(sub.x + Math.cos(sub.aim) * sub.back.x, sub.y + Math.sin(sub.aim) * sub.back.x); ctx.save(); ctx.rotate(sub.roll.x * 0.8); ctx.scale(1 + sq, 1 - sq)
+  ctx.save(); ctx.scale(f, 1); const pw = Math.abs(Math.sin(sub.prop)) * 13 + 3; ctx.fillStyle = '#c9cfda'; ctx.beginPath(); ctx.ellipse(-43, 2, 3, pw, 0, 0, TAU); ctx.fill(); ctx.fillStyle = '#b5622f'; ctx.beginPath(); ctx.roundRect(-43, -4, 14, 12, 3); ctx.fill(); ctx.beginPath(); ctx.moveTo(-26, -10); ctx.lineTo(-42, -23); ctx.lineTo(-34, 0); ctx.fill()
+  ctx.fillStyle = '#e88b3a'; ctx.beginPath(); ctx.ellipse(0, 0, 35, 25, 0, 0, TAU); ctx.fill(); ctx.fillStyle = '#c96f2c'; ctx.beginPath(); ctx.ellipse(0, 0, 35, 25, 0, 0.1, Math.PI - 0.1); ctx.quadraticCurveTo(0, 12, 34, 3); ctx.fill(); ctx.fillStyle = '#ffb45e'; ctx.beginPath(); ctx.ellipse(-7, -14, 17, 5, -0.15, 0, TAU); ctx.fill(); ctx.fillStyle = '#b5622f'; ctx.beginPath(); ctx.roundRect(-9, -36, 15, 14, 4); ctx.fill(); ctx.fillStyle = '#8b96a8'; ctx.fillRect(-3, -44, 3, 9); ctx.fillStyle = '#ff6a52'; ctx.beginPath(); ctx.arc(-1.5, -46, 3 + Math.sin(g.t * 4) * 0.6, 0, TAU); ctx.fill()
+  ctx.fillStyle = '#5a3a2c'; ctx.beginPath(); ctx.arc(12, -2, 15, 0, TAU); ctx.fill(); ctx.fillStyle = '#9fe0e0'; ctx.beginPath(); ctx.arc(12, -2, 11.5, 0, TAU); ctx.fill(); ctx.save(); ctx.beginPath(); ctx.arc(12, -2, 11.5, 0, TAU); ctx.clip(); ctx.fillStyle = '#f2c79a'; ctx.beginPath(); ctx.arc(12, 3, 8, 0, TAU); ctx.fill(); ctx.fillStyle = '#e2573f'; ctx.beginPath(); ctx.arc(12, -2, 8.5, Math.PI, TAU); ctx.fill(); ctx.fillStyle = '#33211c'; const bl = g.t % 3.4 < 0.12 ? 0.3 : 1.7; ctx.beginPath(); ctx.ellipse(11, 3, 1.4, bl, 0, 0, TAU); ctx.ellipse(16.5, 3, 1.4, bl, 0, 0, TAU); ctx.fill(); ctx.restore(); ctx.fillStyle = '#ffffff8c'; ctx.beginPath(); ctx.ellipse(8, -8, 5, 2.4, -0.6, 0, TAU); ctx.fill(); ctx.restore(); ctx.restore()
+  ctx.translate(0, 8); ctx.rotate(sub.aim); if (g.p.l) ctx.translate(rand(-2, 0), rand(-1, 1)); ctx.fillStyle = '#6d7a94'; ctx.beginPath(); ctx.roundRect(6, -5, 24, 10, 4); ctx.fill(); ctx.fillStyle = g.p.r && !g.p.l ? '#ffd98a' : '#9aa7bf'; ctx.beginPath(); ctx.roundRect(24, -8, 10, 16, 3); ctx.fill(); ctx.restore()
+}
+K.start({
+  id: '05-silt', title: 'Silt', line: 'Blow the sand off the sea floor and see what the water gives back.', step: 1 / 120,
+  keys: [['W A S D', 'swim'], ['Hold left', 'water jet'], ['Hold right', 'pull things in']],
+  feel: [{ key: 'jet', label: 'Jet strength', min: 0.4, max: 2.6, value: 1 }, { key: 'loose', label: 'How loose the sand is', min: 0.1, max: 2.4, value: 1 }, { key: 'shake', label: 'Shake', min: 0, max: 3, value: 1 }],
+  init, update, render, resize,
+  async bot(b, g) {
+    const f = finds.filter((q) => !q.got).sort((a, q) => Math.abs(a.x - sub.x) - Math.abs(q.x - sub.x))[0]; if (!f) return b.wait(1500)
+    const KEYS = ['KeyD', 'KeyA', 'KeyS', 'KeyW'], off = () => KEYS.forEach((c) => b.unkey(c)); let to = null, stop = false
+    const drive = (async () => { while (!stop) { const dx = to[0] - sub.x - sub.vx * 0.35, dy = to[1] - sub.y - sub.vy * 0.35;[dx > 26, dx < -26, dy > 22, dy < -22].forEach((o, i) => (o ? b.key(KEYS[i]) : b.unkey(KEYS[i]))); await b.wait(30) } off() })
+    const at = (x, y, ms) => b.to((x - cam.x) * zoom / g.w, (y - cam.y) * zoom / g.h, ms), side = f.x < 400 ? 1 : f.x > WW - 400 ? -1 : sub.x < f.x ? -1 : 1
+    to = [f.x + side * 120, bedY(f.x) - 165]; const d = drive(); for (let i = 0; i < 60 && Math.hypot(to[0] - sub.x, to[1] - sub.y) > 150; i++) await at(f.x, bedY(f.x), 100)
+    b.down(); for (let i = 0; i < 16 && f.in; i++) { to = [f.x + side * (110 - (i % 4) * 26), bedY(f.x) - 165]; await at(f.x + rand(-44, 44), f.y + 14, 380) } b.up(); await at(f.x, f.y - 20, 500); await b.wait(500)
+    b.down('r'); for (let i = 0; i < 16 && !f.got; i++) { to = [f.x + side * 90, f.y - 130]; await at(f.x, f.y, 200) } b.up('r'); stop = true; await d; await b.wait(700)
+  },
+})
+</script></body></html>
